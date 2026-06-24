@@ -1,0 +1,166 @@
+version: '3.5'
+
+services:
+  etcd:
+    container_name: milvus-etcd
+    image: quay.io/coreos/etcd:v3.5.25
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - d:/dockerVolumes/milvus-etcd/etcd:/etcd
+      - d:/dockerVolumes/milvus-etcd/configs:/milvus/configs
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  minio:
+    container_name: milvus-minio
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "9001:9001"
+      - "9000:9000"
+    volumes:
+      - d:/dockerVolumes/minio:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  standalone:
+    container_name: milvus-standalone
+    image: milvusdb/milvus:v2.6.18
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+    - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MQ_TYPE: woodpecker
+    volumes:
+      - d:/dockerVolumes/milvus:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      - "etcd"
+      - "minio"
+
+  # ============================================================
+  # Neo4j 知识图谱服务（PRD §3.6 KG-01）
+  # ------------------------------------------------------------
+  # 端口：
+  #   7474 — HTTP 浏览器 UI（访问 http://localhost:7474）
+  #   7687 — Bolt 协议（Python Driver 走这个端口连接）
+  # 默认账号：neo4j / tyagent_neo4j
+  #   - 首次启动若需修改密码，请同时更新本仓库 .env 中的 NEO4J_PASSWORD
+  # 插件：APOC（KG-03 多跳查询常用过程库）
+  # 资源：堆内存 1G、page cache 512m，适配开发环境；生产部署需调大
+  # ============================================================
+  neo4j:
+    container_name: tyagent-neo4j
+    image: neo4j:5.26-community
+    environment:
+      # 初始账号密码（首次启动生效，后续改密走 cypher 或 neo4j-admin）
+      NEO4J_AUTH: neo4j/tyagent_neo4j
+      # 启用 APOC 插件；通过 NEO4J_PLUGINS 自动下载并安装
+      NEO4J_PLUGINS: '["apoc"]'
+      # 允许 APOC 的非受限过程调用（如 apoc.export.*、apoc.load.*）
+      NEO4J_dbms_security_procedures_unrestricted: 'apoc.*'
+      NEO4J_dbms_security_procedures_allowlist: 'apoc.*'
+      # JVM 内存（开发态保守设置）
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1G
+      NEO4J_server_memory_pagecache_size: 512m
+    volumes:
+      - d:/dockerVolumes/neo4j/data:/data
+      - d:/dockerVolumes/neo4j/logs:/logs
+      - d:/dockerVolumes/neo4j/plugins:/plugins
+      - d:/dockerVolumes/neo4j/import:/var/lib/neo4j/import
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    healthcheck:
+      test: ["CMD-SHELL", "wget --quiet --tries=1 --spider http://localhost:7474 || exit 1"]
+      interval: 30s
+      start_period: 60s
+      timeout: 10s
+      retries: 3
+
+  # ============================================================
+  # Redis 服务（V1.5 PRD §3.4 TASK-01 引入，Celery broker / backend）
+  # ------------------------------------------------------------
+  # 端口：6379 (Bolt)
+  # 镜像：redis:7-alpine（V1.5 PRD §2.1 指定 Redis 7）
+  # 持久化：appendonly yes + AOF；卷固定挂到 d:/dockerVolumes/redis/data
+  # 开发态无密码；生产部署务必加 --requirepass <strong>
+  # ============================================================
+  redis:
+    container_name: tyagent-redis
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - d:/dockerVolumes/redis/data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # ============================================================
+  # PostgreSQL 服务（V1.5 集成测试本地化，2026-06-11）
+  # ------------------------------------------------------------
+  # 端口：5432
+  # 镜像：postgres:17-alpine（与 V1.0 联调通过的 PostgreSQL 17 对齐）
+  # 默认账号 / 库：postgres / postgres / tyagent
+  #   - 与 .env.example 中 DATABASE_URL 一致，开箱即用
+  #   - 集成测试用 tyagent_test（init 脚本会自动建）
+  # 持久化卷：d:/dockerVolumes/postgres/data
+  # 性能调优：默认参数即可（开发态），生产部署需做 shared_buffers / wal 调优
+  # ============================================================
+  postgres:
+    container_name: tyagent-postgres
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: tyagent
+      # UTF-8 编码 + 中文 collate；存储中文标题/摘要不踩坑
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - d:/dockerVolumes/postgres/data:/var/lib/postgresql/data
+      # 容器首次启动时自动跑 /docker-entrypoint-initdb.d/*.sql；
+      # 这里挂载一段 SQL 建测试库 tyagent_test
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tyagent"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+networks:
+  default:
+    name: milvus
