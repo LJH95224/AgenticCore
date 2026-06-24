@@ -44,6 +44,51 @@ def _load_dotenv_into_environ() -> None:
 _load_dotenv_into_environ()
 
 
+# ────────────── 路由内省辅助 ──────────────
+# FastAPI 0.138+ 在父 router/app.routes 里登记 `_IncludedRouter`（include_router 挂上来的
+# 子路由），这类对象没有 `.path` 也没有 `.routes`，必须从 `.original_router.routes`
+# 递归下钻，再把外层 `.include_context.prefix` 拼回去，才能拿到真实的端点路径。
+def collect_route_paths(router_or_app) -> list[str]:
+    """递归收集 router / app 下所有挂载路由的 path（含 include_router 的 prefix）。
+
+    支持的节点形态：
+    * `Route` / `APIRoute` —— 有 `.path`，直接收集
+    * `APIRouter` / `FastAPI` —— 没有 `.path`，递归 `.routes`
+    * `_IncludedRouter`（FastAPI 0.138+）—— 走 `.original_router` + `.include_context.prefix`
+    """
+    paths: list[str] = []
+    seen: set[int] = set()
+
+    def _walk(node, prefix: str = "") -> None:
+        node_id = id(node)
+        if node_id in seen:
+            return
+        seen.add(node_id)
+
+        # _IncludedRouter：拼前缀后递归进原始子 router
+        original = getattr(node, "original_router", None)
+        include_ctx = getattr(node, "include_context", None)
+        if original is not None and include_ctx is not None:
+            sub_prefix = prefix + getattr(include_ctx, "prefix", "")
+            _walk(original, sub_prefix)
+            return
+
+        # 普通容器（APIRouter / FastAPI）：直接展开 routes，无额外前缀
+        sub_routes = getattr(node, "routes", None)
+        if sub_routes is None:
+            return
+        for r in sub_routes:
+            path = getattr(r, "path", None)
+            if path is not None:
+                paths.append(prefix + path)
+                continue
+            # 没有 path 的子节点继续递归（_IncludedRouter / 嵌套 APIRouter）
+            _walk(r, prefix)
+
+    _walk(router_or_app)
+    return paths
+
+
 # ────────────── 集成测试 DB 相关 ──────────────
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")

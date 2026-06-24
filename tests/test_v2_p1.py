@@ -357,7 +357,9 @@ class TestV2QueryEndpoint:
         """V2 router 应包含 /query 端点。"""
         from app.api.v2.router import router
 
-        routes = [r.path for r in router.routes]
+        from tests.conftest import collect_route_paths
+
+        routes = collect_route_paths(router)
         # query 端点路径
         query_routes = [r for r in routes if "query" in r]
         assert len(query_routes) > 0, "V2 router 缺少 query 端点"
@@ -366,10 +368,10 @@ class TestV2QueryEndpoint:
         """/api/v2/query 路由必须在 FastAPI app 中注册。"""
         from app.main import create_app
 
+        from tests.conftest import collect_route_paths
+
         app = create_app()
-        all_paths = [
-            r.path for r in app.routes if hasattr(r, "path")
-        ]
+        all_paths = collect_route_paths(app)
         v2_paths = [p for p in all_paths if "/api/v2" in p]
         assert len(v2_paths) > 0, "/api/v2 路由未注册"
         # 至少有 traces 和 query

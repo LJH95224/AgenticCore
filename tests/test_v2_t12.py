@@ -432,5 +432,8 @@ class TestAnalyticsEndpoint:
     def test_analytics_router_registered(self):
         """验证 /analytics 路由已注册。"""
         from app.api.v2.router import router
-        paths = [r.path for r in router.routes]
+
+        from tests.conftest import collect_route_paths
+
+        paths = collect_route_paths(router)
         assert any("/analytics" in p for p in paths), f"/analytics 不在路由中: {paths}"

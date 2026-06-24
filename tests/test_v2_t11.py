@@ -969,7 +969,9 @@ class TestEvaluationRouterRegistration:
         """3 个 EVA 路径都挂到 /api/v2 前缀下。"""
         from app.api.v2.router import router
 
-        paths = {r.path for r in router.routes}
+        from tests.conftest import collect_route_paths
+
+        paths = set(collect_route_paths(router))
         assert "/api/v2/knowledge-bases/{kb_id}/evaluate" in paths
         assert "/api/v2/knowledge-bases/{kb_id}/evaluations" in paths
         assert "/api/v2/knowledge-bases/{kb_id}/evaluations/{eval_task_id}" in paths
@@ -978,11 +980,10 @@ class TestEvaluationRouterRegistration:
         """main.create_app 后 OpenAPI 能看到 EVA 端点。"""
         from app.main import create_app
 
+        from tests.conftest import collect_route_paths
+
         app = create_app()
-        eva_routes = [
-            r.path for r in app.routes
-            if hasattr(r, "path") and "evaluat" in r.path
-        ]
+        eva_routes = [p for p in collect_route_paths(app) if "evaluat" in p]
         # 至少看到 3 条评估相关路由
         assert len(eva_routes) >= 3
 

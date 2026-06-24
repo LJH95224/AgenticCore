@@ -143,7 +143,7 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: tyagent
+      POSTGRES_DB: agenticcore
       # UTF-8 编码 + 中文 collate；存储中文标题/摘要不踩坑
       POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
       TZ: Asia/Shanghai
@@ -152,10 +152,8 @@ services:
     volumes:
       - d:/dockerVolumes/postgres/data:/var/lib/postgresql/data
       # 容器首次启动时自动跑 /docker-entrypoint-initdb.d/*.sql；
-      # 这里挂载一段 SQL 建测试库 tyagent_test
-      - ./postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d tyagent"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d agenticcore"]
       interval: 10s
       timeout: 3s
       retries: 10

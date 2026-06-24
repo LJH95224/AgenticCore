@@ -4,4 +4,74 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+# 依赖必须保留在 pyproject.toml — 本项目用 uv + uv.lock 锁版本
+dependencies = [
+    "alembic>=1.18.4",
+    "asyncpg>=0.31.0",
+    "celery>=5.6.3",
+    "fastapi[standard]>=0.138.0",
+    "jieba>=0.42.1",
+    "langchain-core>=1.4.8",
+    "langchain-openai>=1.3.3",
+    "langchain-text-splitters>=1.1.2",
+    "langgraph>=1.2.6",
+    "litellm>=1.89.3",
+    "markdown-it-py>=4.2.0",
+    "neo4j>=6.2.0",
+    "pydantic>=2.13.4",
+    "pydantic-settings>=2.14.2",
+    "pymilvus>=3.0.0",
+    "pymupdf>=1.27.2.3",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "python-docx>=1.2.0",
+    "python-dotenv>=1.2.2",
+    "python-multipart>=0.0.32",
+    "ragas>=0.4.3",
+    "redis>=8.0.1",
+    "ruff>=0.15.19",
+    "sse-starlette>=3.4.5",
+    "tiktoken>=0.13.0",
+    "unstructured>=0.23.1",
+]
+
+# ============================================================
+# AgenticCore（TyAgent）— 工程配置（ruff + pytest）
+# 依赖见上方 [project].dependencies；本段只做工具配置。
+# ============================================================
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# alembic/versions 是自动生成；uploads / data / __pycache__ 是运行时产物
+extend-exclude = [
+    "docs",
+    ".venv",
+    "alembic/versions",
+    "uploads",
+    "data",
+    ".pytest_cache",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "W",   # pycodestyle warnings
+]
+ignore = [
+    "E501",  # 行长由 ruff format 控制
+]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+# 只跑 tests/；防止 scripts/embedding_test.py 这类脚本被 pytest 误收
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-ra -q"

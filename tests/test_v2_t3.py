@@ -275,7 +275,9 @@ class TestTraceEndpoints:
         """Trace router 必须包含两个端点。"""
         from app.api.v2.endpoints.traces import router
 
-        routes = [r.path for r in router.routes]
+        from tests.conftest import collect_route_paths
+
+        routes = collect_route_paths(router)
         assert "/traces/{trace_id}" in routes
         assert "/traces/sessions/{session_id}/traces" in routes
 
@@ -412,13 +414,11 @@ class TestV2Router:
         """main.py create_app 必须挂载 V2 router。"""
         from app.main import create_app
 
+        from tests.conftest import collect_route_paths
+
         app = create_app()
         # 检查 /api/v2 路由是否存在
-        v2_routes = [
-            r.path
-            for r in app.routes
-            if hasattr(r, "path") and "/api/v2" in r.path
-        ]
+        v2_routes = [p for p in collect_route_paths(app) if "/api/v2" in p]
         assert len(v2_routes) > 0, "V2 路由未挂载"
 
 

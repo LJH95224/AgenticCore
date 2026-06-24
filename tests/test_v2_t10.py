@@ -319,7 +319,10 @@ class TestRetrieveEndpoint:
     def test_retrieve_router_registered(self):
         """验证 /retrieve 路由已注册到 V2 router。"""
         from app.api.v2.router import router
-        paths = [r.path for r in router.routes]
+
+        from tests.conftest import collect_route_paths
+
+        paths = collect_route_paths(router)
         assert any("/retrieve" in p for p in paths), f"/retrieve 不在路由中: {paths}"
 
 
@@ -391,7 +394,10 @@ class TestRerankEndpoint:
     def test_rerank_router_registered(self):
         """验证 /rerank 路由已注册。"""
         from app.api.v2.router import router
-        paths = [r.path for r in router.routes]
+
+        from tests.conftest import collect_route_paths
+
+        paths = collect_route_paths(router)
         assert any("/rerank" in p for p in paths), f"/rerank 不在路由中: {paths}"
 
 
@@ -531,7 +537,10 @@ class TestGenerateEndpoint:
     def test_generate_router_registered(self):
         """验证 /generate 路由已注册。"""
         from app.api.v2.router import router
-        paths = [r.path for r in router.routes]
+
+        from tests.conftest import collect_route_paths
+
+        paths = collect_route_paths(router)
         assert any("/generate" in p for p in paths), f"/generate 不在路由中: {paths}"
 
 

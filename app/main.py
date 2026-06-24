@@ -192,7 +192,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title=settings.app_name,
-        description="GeoAgent - 气象空间智能体后端引擎",
+        description="AgenticCore - 智能体后端引擎",
         version="0.1.0",
         lifespan=lifespan,
     )
