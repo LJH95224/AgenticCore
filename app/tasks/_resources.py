@@ -133,7 +133,9 @@ async def task_resources() -> AsyncIterator[TaskResources]:
         except Exception as e:  # noqa: BLE001
             logger.warning("TaskResources Milvus close 失败: %s", e)
         try:
-            await engine.dispose()
+            # close=False：Celery prefork 子进程只丢弃从父进程继承来的连接池引用，
+            # 不主动关闭可能属于父进程的 socket；下次任务需要连接时重新建立。
+            await engine.dispose(close=False)
         except Exception as e:  # noqa: BLE001
             logger.warning("TaskResources PG dispose 失败: %s", e)
         logger.info("TaskResources 已释放")

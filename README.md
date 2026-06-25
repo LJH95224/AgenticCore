@@ -13,7 +13,7 @@
 
 - **🤖 ReAct Agent**：基于 LangGraph 的 `call_model → tools → call_model` 循环，原生支持 SSE 流式输出
 - **🔍 混合 RAG**：Milvus 向量召回 + BM25 稀疏检索 + RRF 融合 + 在线 Reranker（SiliconFlow / Cohere 兼容）
-- **🧠 知识图谱 RAG**：Neo4j 存储；Query NER → 实体锚定 → Cypher 多跳召回
+- **🧠 知识图谱增强检索**：Neo4j 存储文档-实体共现；Query NER → 实体锚定 → 相关文档增强召回。当前不做实体间语义关系抽取，不能等同于完整知识图谱多跳推理
 - **📑 IDP 文档管道**：解析 → 智能切分 → 表格描述 → 段落摘要 → 双层索引 → 文档元数据自动抽取
 - **🛡️ 统一查询接口** `/api/v2/query`：Query 改写（HyDE / multi_query）+ NER + 图谱锚定 + 混合检索 + LLM 生成 + 答案自检 + Citation 解析，端到端硬超时保护
 - **💬 会话管理**：PostgreSQL 持久化 + 上下文窗口截断 + 异步标题 / 摘要生成（Celery）
@@ -54,6 +54,12 @@
 ```
 
 **LLM 统一通过 [LiteLLM](https://github.com/BerriAI/litellm) 网关调用**，默认 chat 模型为 DeepSeek-v4-flash，embedding 走 SiliconFlow Qwen3-Embedding-8B（4096 维），rerank 走 SiliconFlow Qwen3-Reranker-8B。所有模型只需改 `.env` 即可切换厂商。
+
+### Graph RAG 能力边界
+
+当前 Graph RAG 的主要作用是把文档中抽取到的实体写入 Neo4j，并在查询时通过 NER 实体锚定增强检索召回。图谱中核心关系是 Document 与 Entity 的共现关系，暂未抽取实体之间的业务语义关系（如因果、隶属、依赖）。
+
+因此，当前能力应理解为"实体共现增强检索"，不是完整的知识图谱多跳推理。Agent 工具 `query_knowledge_graph` 可以直接查询 Neo4j，但其效果仍受实体抽取质量和关系建模粒度限制。
 
 ---
 

@@ -12,7 +12,7 @@ AgenticCore 是一个面向「问答 + 检索 + 工具调用」场景的智能�
 |--------|------|---------|
 | **ReAct Agent** | LangGraph 编排：`call_model → tools → call_model` 循环；流式 SSE 输出 | [app/agent/](app/agent/) |
 | **混合 RAG** | Milvus 向量 + BM25 稀疏向量 + RRF 融合 + 在线 Reranker | [app/rag/](app/rag/) |
-| **知识图谱 RAG** | Neo4j 存储；Query NER → 实体锚定 → Cypher 多跳召回 | [app/kg/](app/kg/) |
+| **知识图谱增强检索** | Neo4j 存储文档-实体共现；Query NER → 实体锚定 → 相关文档增强召回。当前不抽取实体间业务语义关系，不等同完整 KG 多跳推理 | [app/kg/](app/kg/) |
 | **IDP 文档管道** | 解析 → 切分 → 表格描述 → 段落摘要 → 双层索引 → 文档元数据抽取 | [app/ingest/](app/ingest/) |
 | **统一查询 `/v2/query`** | Query 改写（HyDE / multi_query） + NER + 图谱锚定 + 混合检索 + LLM 生成 + 答案自检 + Citation 解析 | [app/api/v2/endpoints/query.py](app/api/v2/endpoints/query.py) |
 | **会话与消息** | PostgreSQL 持久化 + SES-09 上下文窗口截断 + 异步标题/摘要 | [app/services/chat_service.py](app/services/chat_service.py)、[app/tasks/session_task.py](app/tasks/session_task.py) |
@@ -190,6 +190,8 @@ alembic revision --autogenerate -m "add foo column"   # 生成新迁移
 - **查询**：[app/kg/query.py](app/kg/query.py)
 - **写入**：[app/kg/writer.py](app/kg/writer.py)
 - **工具**：[app/kg/tool.py](app/kg/tool.py) → `query_knowledge_graph`
+
+当前 Graph RAG 的图谱主干是 Document 与 Entity 的共现关系，查询链路通过 NER 实体锚定增强文档召回；尚未抽取实体之间的业务语义关系（如因果、隶属、依赖），因此不要把它描述为完整知识图谱多跳推理能力。
 
 ### 6.5 异步任务（Celery）
 - **入口**：[app/tasks/celery_app.py](app/tasks/celery_app.py)

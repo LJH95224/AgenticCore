@@ -207,7 +207,6 @@ async def _mark_neo4j_degraded(
     warning = {
         "neo4j_failed": True,
         "neo4j_error_type": type(error).__name__,
-        "neo4j_error": str(error)[:500],
         "neo4j_failed_at": _utc_now_iso(),
     }
     async with resources.db() as session:
@@ -258,18 +257,24 @@ async def _cleanup_neo4j_document_for_file(
     kb_id: uuid.UUID,
     file_id: uuid.UUID,
 ) -> None:
-    """失败补偿：删除任务级 Neo4j driver 中该文件的 Document 节点。"""
+    """失败补偿：清理 Neo4j 中该文件的 Document + 孤立 Entity。"""
+    from app.kg.cleanup import remove_document_from_graph
+
     settings = get_settings()
-    delete_cypher = """
-    MATCH (d:Document {document_id: $document_id, kb_id: $kb_id})
-    DETACH DELETE d
-    """.strip()
     try:
-        async with resources.neo4j.session(database=settings.neo4j_database) as sess:
-            await sess.run(delete_cypher, document_id=str(file_id), kb_id=str(kb_id))
-        logger.info("失败补偿已清理 Neo4j Document kb_id=%s file_id=%s", kb_id, file_id)
+        await remove_document_from_graph(
+            driver=resources.neo4j,
+            document_id=str(file_id),
+            kb_id=str(kb_id),
+            database=settings.neo4j_database,
+        )
     except Exception as e:  # noqa: BLE001
-        logger.warning("失败补偿清理 Neo4j 失败 kb_id=%s file_id=%s err=%s", kb_id, file_id, e)
+        logger.warning(
+            "失败补偿清理 Neo4j 失败 kb_id=%s file_id=%s err=%s",
+            kb_id,
+            file_id,
+            e,
+        )
 
 
 # ──────────────── 十一步管道 ────────────────
@@ -734,6 +739,14 @@ async def _step_neo4j_write(
     settings = get_settings()
     document_id = str(file_record.id)
     kb_id_str = str(kb.id)
+    from app.kg.cleanup import remove_document_from_graph
+
+    await remove_document_from_graph(
+        driver=resources.neo4j,
+        document_id=document_id,
+        kb_id=kb_id_str,
+        database=settings.neo4j_database,
+    )
 
     # Document 节点
     upsert_doc_cypher = """

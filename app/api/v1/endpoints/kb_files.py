@@ -20,6 +20,24 @@ from app.services import kb_file_service
 
 logger = logging.getLogger(__name__)
 
+
+def _to_file_detail(kb_file) -> FileDetail:
+    """ORM -> FileDetail，并填充安全降级字段。"""
+    item = FileDetail.model_validate(kb_file)
+    item.degraded, item.degraded_reasons = kb_file_service.compute_file_degraded(
+        getattr(kb_file, "doc_metadata", None)
+    )
+    return item
+
+
+def _to_file_list_item(kb_file) -> FileListItem:
+    """ORM -> FileListItem，并填充安全降级字段。"""
+    item = FileListItem.model_validate(kb_file)
+    item.degraded, item.degraded_reasons = kb_file_service.compute_file_degraded(
+        getattr(kb_file, "doc_metadata", None)
+    )
+    return item
+
 # 注意：路径里有 {kb_id}，所以前缀放到 router 顶层
 router = APIRouter(prefix="/knowledge-bases/{kb_id}/files", tags=["知识库文件"])
 
@@ -56,9 +74,7 @@ async def upload_kb_file(
         kb_id,
         kb_file.filename,
     )
-    return ApiResponse[FileDetail].success(
-        FileDetail.model_validate(kb_file)
-    )
+    return ApiResponse[FileDetail].success(_to_file_detail(kb_file))
 
 
 # ──────────────── FILE-02 列表 ────────────────
@@ -79,7 +95,7 @@ async def list_files(
         db, kb_id, page=page, page_size=page_size
     )
     payload = FileListResponse(
-        items=[FileListItem.model_validate(f) for f in items],
+        items=[_to_file_list_item(f) for f in items],
         page=page,
         page_size=page_size,
         total=total,
@@ -101,7 +117,7 @@ async def get_file_detail(
 ) -> ApiResponse[FileDetail]:
     """查询文件详情与入库进度（FILE-03）。前端按 2s 轮询此接口。"""
     kb_file = await kb_file_service.get_file_or_raise(db, kb_id, file_id)
-    return ApiResponse[FileDetail].success(FileDetail.model_validate(kb_file))
+    return ApiResponse[FileDetail].success(_to_file_detail(kb_file))
 
 
 # ──────────────── FILE-04 删除 ────────────────
@@ -150,5 +166,5 @@ async def reindex_file(
         kb_file.celery_task_id,
     )
     return ApiResponse[FileDetail].success(
-        FileDetail.model_validate(kb_file), message="重建任务已提交"
+        _to_file_detail(kb_file), message="重建任务已提交"
     )

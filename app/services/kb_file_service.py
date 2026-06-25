@@ -241,6 +241,20 @@ async def upload_file(
     return kb_file
 
 
+
+def compute_file_degraded(doc_metadata: dict | None) -> tuple[bool, list[str]]:
+    """从 doc_metadata 中派生安全的降级状态，不暴露内部错误详情。"""
+    warnings = (doc_metadata or {}).get("_ingest_warnings")
+    if not isinstance(warnings, dict):
+        return False, []
+
+    reasons: list[str] = []
+    if warnings.get("neo4j_failed"):
+        reasons.append("neo4j_failed")
+
+    return bool(reasons), reasons
+
+
 # ──────────────── FILE-02 列表 ────────────────
 
 
@@ -391,7 +405,7 @@ async def _cleanup_neo4j_entities_for_file(
         False — 清理失败，调用方应改 pending_cleanup
     """
     try:
-        from app.core.config import get_settings
+        from app.kg.cleanup import remove_document_from_graph
         from app.kg.neo4j_client import get_neo4j_driver
     except ImportError as e:
         logger.error("Neo4j 驱动不可用，跳过实体清理: %s", e)
@@ -404,25 +418,12 @@ async def _cleanup_neo4j_entities_for_file(
         return True
 
     settings = get_settings()
-    document_id = str(file_id)
-    kb_id_str = str(kb_id)
-
-    delete_cypher = """
-    MATCH (d:Document {document_id: $document_id, kb_id: $kb_id})
-    DETACH DELETE d
-    """.strip()
-
     try:
-        async with driver.session(database=settings.neo4j_database) as sess:
-            await sess.run(
-                delete_cypher,
-                document_id=document_id,
-                kb_id=kb_id_str,
-            )
-        logger.info(
-            "Neo4j Document 节点已清理 kb_id=%s file_id=%s",
-            kb_id,
-            file_id,
+        await remove_document_from_graph(
+            driver=driver,
+            document_id=str(file_id),
+            kb_id=str(kb_id),
+            database=settings.neo4j_database,
         )
         return True
     except Exception as e:  # noqa: BLE001

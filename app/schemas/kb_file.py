@@ -39,6 +39,11 @@ class FileListItem(BaseModel):
     )
     created_at: datetime
     completed_at: datetime | None = None
+    degraded: bool = Field(default=False, description="入库是否发生软降级")
+    degraded_reasons: list[str] = Field(
+        default_factory=list,
+        description="软降级原因标识列表；不包含内部错误详情",
+    )
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -72,6 +77,11 @@ class FileDetail(BaseModel):
     celery_task_id: str | None = None
     created_at: datetime
     completed_at: datetime | None = None
+    degraded: bool = Field(default=False, description="入库是否发生软降级")
+    degraded_reasons: list[str] = Field(
+        default_factory=list,
+        description="软降级原因标识列表；不包含内部错误详情",
+    )
 
     model_config = ConfigDict(from_attributes=True)
 

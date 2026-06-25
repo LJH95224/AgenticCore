@@ -208,7 +208,52 @@ async def test_delete_file_both_fail(_mock_db_session, _mock_kb_file, monkeypatc
     kb_file_service._safe_remove_disk.assert_not_called()
 
 
-# ──────────────────── Part 4: delete_kb 补偿分支 ────────────────────
+
+@pytest.mark.asyncio
+async def test_cleanup_neo4j_entities_for_file_uses_shared_cleanup(monkeypatch):
+    """文件级 Neo4j 清理应复用共享函数，避免删除逻辑分叉。"""
+    from app.services import kb_file_service
+
+    driver = MagicMock()
+    cleanup = AsyncMock()
+
+    class FakeDriverModule:
+        @staticmethod
+        def get_neo4j_driver():
+            return driver
+
+    class FakeCleanupModule:
+        remove_document_from_graph = cleanup
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "app.kg.neo4j_client",
+        FakeDriverModule,
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "app.kg.cleanup",
+        FakeCleanupModule,
+    )
+    monkeypatch.setattr(
+        kb_file_service,
+        "get_settings",
+        lambda: type("S", (), {"neo4j_database": "neo4j"})(),
+    )
+
+    kb_id = uuid.uuid4()
+    file_id = uuid.uuid4()
+
+    ok = await kb_file_service._cleanup_neo4j_entities_for_file(kb_id, file_id)
+
+    assert ok is True
+    cleanup.assert_awaited_once_with(
+        driver=driver,
+        document_id=str(file_id),
+        kb_id=str(kb_id),
+        database="neo4j",
+    )
+
 
 
 @pytest.mark.asyncio

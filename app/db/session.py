@@ -28,24 +28,38 @@ from app.core.config import get_settings
 
 _settings = get_settings()
 
-# asyncpg connect_args：
-# - ssl=False 强制关闭 SSL 探测。
-#   asyncpg 默认 ssl='prefer'，在 Windows 上 SSL 握手偶发 [WinError 121]
-#   信号灯超时，破坏开发体验。如果服务端要求 SSL，可改成 'require' 或自定义
-#   SSL Context。本项目当前 PG 实例未配置 SSL，所以直接关闭最稳。
-_connect_args = {"ssl": False} if "+asyncpg" in _settings.database_url else {}
+
+def _build_engine_kwargs(settings, *, in_test_mode: bool) -> dict:
+    """构造 SQLAlchemy AsyncEngine 参数，便于单测连接池配置。"""
+    # asyncpg connect_args：
+    # - ssl=False 强制关闭 SSL 探测。
+    #   asyncpg 默认 ssl='prefer'，在 Windows 上 SSL 握手偶发 [WinError 121]
+    #   信号灯超时，破坏开发体验。如果服务端要求 SSL，可改成 'require' 或自定义
+    #   SSL Context。本项目当前 PG 实例未配置 SSL，所以直接关闭最稳。
+    connect_args = {"ssl": False} if "+asyncpg" in settings.database_url else {}
+    kwargs: dict = {
+        "echo": False,
+        "future": True,
+        "connect_args": connect_args,
+    }
+    if in_test_mode:
+        kwargs["poolclass"] = NullPool
+    else:
+        kwargs.update(
+            {
+                "pool_pre_ping": True,
+                "pool_size": settings.database_pool_size,
+                "max_overflow": settings.database_max_overflow,
+                "pool_timeout": settings.database_pool_timeout,
+                "pool_recycle": settings.database_pool_recycle,
+            }
+        )
+    return kwargs
+
 
 # 测试环境强制 NullPool（见模块 docstring 第二段）
 _in_test_mode = bool(os.getenv("TEST_DATABASE_URL"))
-_engine_kwargs: dict = {
-    "echo": False,
-    "future": True,
-    "connect_args": _connect_args,
-}
-if _in_test_mode:
-    _engine_kwargs["poolclass"] = NullPool
-else:
-    _engine_kwargs["pool_pre_ping"] = True
+_engine_kwargs = _build_engine_kwargs(_settings, in_test_mode=_in_test_mode)
 
 engine: AsyncEngine = create_async_engine(
     _settings.database_url,

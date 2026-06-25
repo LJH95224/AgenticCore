@@ -323,15 +323,21 @@ def mock_env_vars():
     """
     from app.core.config import get_settings
 
+    original_values: dict[str, str | None] = {}
+
     def _apply(**kwargs):
         for k, v in kwargs.items():
+            if k not in original_values:
+                original_values[k] = os.environ.get(k)
             os.environ[k] = str(v) if v is not None else ""
         get_settings.cache_clear()
 
     yield _apply
 
-    # 清理：恢复默认值
-    keys_to_clear = [k for k in os.environ if k.startswith("LITELLM_")]
-    for k in keys_to_clear:
-        os.environ.pop(k, None)
+    # 清理：只恢复本 fixture 改过的 key，避免污染其它测试依赖的 LITELLM_* 默认环境
+    for k, original in original_values.items():
+        if original is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = original
     get_settings.cache_clear()

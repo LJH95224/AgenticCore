@@ -35,6 +35,11 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/tyagent",
         alias="DATABASE_URL",
     )
+    # PostgreSQL 连接池（FastAPI 全局 AsyncEngine 使用；Celery 单任务资源仍用 NullPool）
+    database_pool_size: int = Field(default=5, alias="DATABASE_POOL_SIZE")
+    database_max_overflow: int = Field(default=10, alias="DATABASE_MAX_OVERFLOW")
+    database_pool_timeout: int = Field(default=30, alias="DATABASE_POOL_TIMEOUT")
+    database_pool_recycle: int = Field(default=1800, alias="DATABASE_POOL_RECYCLE")
 
     # --- LLM 网关（3.2 阶段启用） ---
     # 通过 LiteLLM 统一调用 DeepSeek / Qwen / GLM 等模型，仅需修改 .env 即可切换厂商。

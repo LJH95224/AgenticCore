@@ -338,6 +338,51 @@ async def test_main_neo4j_failure_is_soft(patched_resources, patched_pipeline, m
     degraded_mock.assert_awaited_once()
 
 
+
+
+@pytest.mark.asyncio
+async def test_mark_neo4j_degraded_does_not_store_raw_error():
+    """Neo4j 软失败只记录安全摘要，不把原始错误文本写入 doc_metadata。"""
+    file_id = uuid.uuid4()
+    row = MagicMock()
+    row.doc_metadata = {}
+
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = row
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock(return_value=mock_result)
+    mock_db.commit = AsyncMock()
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _db_factory():
+        yield mock_db
+
+    resources = MagicMock()
+    resources.db = _db_factory
+
+    await ingest_task._mark_neo4j_degraded(
+        resources,
+        file_id,
+        RuntimeError("bolt://internal-host:7687 password=secret"),
+    )
+
+    update_values = mock_db.execute.await_args_list[-1].args[0]._values
+    doc_metadata = next(
+        value.value
+        for key, value in update_values.items()
+        if getattr(key, "key", None) == "doc_metadata"
+    )
+    warnings = doc_metadata["_ingest_warnings"]
+    assert warnings["neo4j_failed"] is True
+    assert warnings["neo4j_error_type"] == "RuntimeError"
+    assert "neo4j_error" not in warnings
+    assert "internal-host" not in str(doc_metadata)
+    assert "secret" not in str(doc_metadata)
+
+
+@pytest.mark.asyncio
 async def test_mark_failed_safe_cleans_cross_store_residue(monkeypatch):
     """失败标记路径会尽力清理 Milvus / Neo4j 残留，避免数据孤岛。"""
     cleanup_milvus = AsyncMock()
@@ -373,6 +418,64 @@ async def test_mark_failed_safe_cleans_cross_store_residue(monkeypatch):
     cleanup_milvus.assert_awaited_once_with(mock_resources, kb_id, file_id)
     cleanup_neo4j.assert_awaited_once_with(mock_resources, kb_id, file_id)
     mock_db_session.commit.assert_awaited_once()
+
+
+
+@pytest.mark.asyncio
+async def test_cleanup_neo4j_document_for_file_uses_shared_cleanup(monkeypatch):
+    """失败补偿清理 Neo4j 时复用共享图谱清理函数。"""
+    cleanup = AsyncMock()
+    monkeypatch.setattr("app.kg.cleanup.remove_document_from_graph", cleanup)
+
+    resources = MagicMock()
+    resources.neo4j = MagicMock()
+    kb_id = uuid.uuid4()
+    file_id = uuid.uuid4()
+
+    await ingest_task._cleanup_neo4j_document_for_file(resources, kb_id, file_id)
+
+    cleanup.assert_awaited_once()
+    kwargs = cleanup.await_args.kwargs
+    assert kwargs["driver"] is resources.neo4j
+    assert kwargs["document_id"] == str(file_id)
+    assert kwargs["kb_id"] == str(kb_id)
+
+
+@pytest.mark.asyncio
+async def test_step_neo4j_write_cleans_existing_document_before_rewrite(monkeypatch):
+    """同 file_id 重新入库写图谱前，先清理旧 Document 与孤立 Entity。"""
+    cleanup = AsyncMock()
+    monkeypatch.setattr("app.kg.cleanup.remove_document_from_graph", cleanup)
+
+    resources = MagicMock()
+    resources.neo4j = MagicMock()
+    kb = _make_kb(uuid.uuid4())
+    file_record = _make_file(uuid.uuid4(), kb.id)
+    chunks = [
+        StructuredChunk(
+            chunk_id="chunk-1",
+            index=0,
+            content="北京文本",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    chunk_entities = [[{"name": "北京", "type": "LOCATION"}]]
+
+    await ingest_task._step_neo4j_write(
+        resources,
+        kb=kb,
+        file_record=file_record,
+        chunks=chunks,
+        chunk_entities=chunk_entities,
+    )
+
+    cleanup.assert_awaited_once()
+    assert resources.neo4j.session.called
 
 
 # ──────────────── Celery task 入口 ────────────────

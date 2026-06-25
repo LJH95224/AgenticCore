@@ -70,6 +70,47 @@ def test_celery_broker_and_backend_overrides():
     _cleanup("REDIS_URL", "CELERY_BROKER_URL", "CELERY_RESULT_BACKEND")
 
 
+# ─────────── 数据库连接池 ───────────
+
+
+def test_database_pool_defaults():
+    s = _fresh_settings(
+        DATABASE_POOL_SIZE=None,
+        DATABASE_MAX_OVERFLOW=None,
+        DATABASE_POOL_TIMEOUT=None,
+        DATABASE_POOL_RECYCLE=None,
+    )
+    assert s.database_pool_size == 5
+    assert s.database_max_overflow == 10
+    assert s.database_pool_timeout == 30
+    assert s.database_pool_recycle == 1800
+    _cleanup(
+        "DATABASE_POOL_SIZE",
+        "DATABASE_MAX_OVERFLOW",
+        "DATABASE_POOL_TIMEOUT",
+        "DATABASE_POOL_RECYCLE",
+    )
+
+
+def test_database_pool_overrides():
+    s = _fresh_settings(
+        DATABASE_POOL_SIZE="8",
+        DATABASE_MAX_OVERFLOW="16",
+        DATABASE_POOL_TIMEOUT="12",
+        DATABASE_POOL_RECYCLE="900",
+    )
+    assert s.database_pool_size == 8
+    assert s.database_max_overflow == 16
+    assert s.database_pool_timeout == 12
+    assert s.database_pool_recycle == 900
+    _cleanup(
+        "DATABASE_POOL_SIZE",
+        "DATABASE_MAX_OVERFLOW",
+        "DATABASE_POOL_TIMEOUT",
+        "DATABASE_POOL_RECYCLE",
+    )
+
+
 # ─────────── 文件上传 ───────────
 
 
