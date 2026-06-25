@@ -106,14 +106,19 @@ async def test_cleanup_neo4j_uses_kb_id_and_document_id(monkeypatch):
     file_id = uuid.uuid4()
     await kb_file_service._cleanup_neo4j_entities_for_file(kb_id, file_id)
 
-    mock_session.run.assert_awaited_once()
-    args, kwargs = mock_session.run.await_args
-    cypher = args[0]
-    # 必须用 document_id + kb_id 复合匹配
-    assert "document_id" in cypher
-    assert "kb_id" in cypher
-    assert "DETACH DELETE" in cypher
-    assert kwargs == {"document_id": str(file_id), "kb_id": str(kb_id)}
+    assert mock_session.run.await_count == 3
+    calls = mock_session.run.await_args_list
+    first_cypher = calls[0].args[0]
+    delete_cypher = calls[1].args[0]
+    orphan_cypher = calls[2].args[0]
+    # 必须先从 Entity.document_ids 移除当前 document_id，再用 document_id + kb_id 复合匹配删除 Document
+    assert "document_ids" in first_cypher
+    assert calls[0].kwargs == {"document_id": str(file_id)}
+    assert "document_id" in delete_cypher
+    assert "kb_id" in delete_cypher
+    assert "DETACH DELETE" in delete_cypher
+    assert calls[1].kwargs == {"document_id": str(file_id), "kb_id": str(kb_id)}
+    assert "DETACH DELETE" in orphan_cypher
 
 
 async def test_cleanup_neo4j_driver_not_initialized_does_not_raise(monkeypatch):
