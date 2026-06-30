@@ -1,11 +1,11 @@
 """chat_service 公开包装接口测试。
 
 验证三个公开接口存在且委托到内部实现（行为与原私有函数一致）。
-不依赖真 DB；用 MagicMock + AsyncMock。
+不依赖真 DB；用 MagicMock。未使用 pytest（保留以兼容 marker 约定）。
 """
 
 import uuid
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
