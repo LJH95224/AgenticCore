@@ -91,7 +91,9 @@ def collect_route_paths(router_or_app) -> list[str]:
 
 # ────────────── 集成测试 DB 相关 ──────────────
 
-TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
+# 优先用 TEST_DATABASE_URL（指向专用测试库）；未设则回退到 .env 里的 DATABASE_URL，
+# 让集成测试开箱即跑，不必额外配置环境变量。
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
 HAS_DB = bool(TEST_DATABASE_URL)
 
 if HAS_DB:
@@ -101,7 +103,7 @@ os.environ["APP_DEBUG"] = "false"
 
 skip_without_db = pytest.mark.skipif(
     not HAS_DB,
-    reason="需要 TEST_DATABASE_URL（指向一个可用的 PostgreSQL 测试库）",
+    reason="需要 TEST_DATABASE_URL 或 DATABASE_URL（指向一个可用的 PostgreSQL 测试库）",
 )
 
 
