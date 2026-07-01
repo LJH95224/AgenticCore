@@ -6,6 +6,7 @@ from app.api.v2.endpoints import (
     analytics,
     evaluations,
     generate,
+    knowledge_bases,
     query,
     rerank,
     retrieve,
@@ -24,6 +25,6 @@ router.include_router(evaluations.router)
 router.include_router(retrieve.router)
 router.include_router(generate.router)
 router.include_router(rerank.router)
-# Task 4/5 完成后启用：
-# router.include_router(knowledge_bases.router)
+router.include_router(knowledge_bases.router)
+# Task 5 完成后启用：
 # router.include_router(kb_files.router)
