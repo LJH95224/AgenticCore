@@ -17,12 +17,11 @@
   - [HTTP 状态码映射](#http-状态码映射)
 - [系统](#系统)
   - [GET `/health`](#get-health)
-- [V1 业务接口](#v1-业务接口)
-  - [会话 `/api/v1/sessions`](#会话-apiv1sessions)
-  - [对话 `/api/v1/chat/stream`](#对话-apiv1chatstream)
-  - [知识库 `/api/v1/knowledge-bases`](#知识库-apiv1knowledge-bases)
-  - [文件 `/api/v1/knowledge-bases/{kb_id}/files`](#文件-apiv1knowledge-baseskb_idfiles)
-- [V2 检索增强接口](#v2-检索增强接口)
+- [V2 接口](#v2-接口)
+  - [会话](#会话-apiv2sessions)
+  - [流式对话](#流式对话-apiv2sessionssession_idchat)
+  - [知识库](#知识库-apiv2knowledge-bases)
+  - [文件](#文件-apiv2knowledge-baseskb_idfiles)
   - [POST `/api/v2/query` — 统一查询](#post-apiv2query--统一查询)
   - [POST `/api/v2/retrieve` — 纯检索](#post-apiv2retrieve--纯检索)
   - [POST `/api/v2/generate` — 纯生成](#post-apiv2generate--纯生成)
@@ -37,17 +36,11 @@
 
 ### 响应包装
 
-所有 **REST** 接口统一返回 `ApiResponse[T]` 结构（PRD §7.1，定义于 [app/schemas/response.py](../app/schemas/response.py)）：
+所有 V2 **REST** 接口的**成功响应直接返回业务对象**，不做 `{code, message, data}` 外层包装。调用方以 HTTP 状态码判定成功与否。
+
+**失败时**统一返回（由 `BusinessError` handler 翻译，参见 [app/api/exceptions.py](../app/api/exceptions.py)）：
 
 ```jsonc
-// 成功
-{
-  "code": 0,
-  "message": "success",
-  "data": { /* 业务对象 */ }
-}
-
-// 失败
 {
   "code": 40400,
   "message": "会话 xx 不存在",
@@ -55,9 +48,7 @@
 }
 ```
 
-> **SSE 流式接口**（`/api/v1/chat/stream`）**不二次包装**，事件体保留自身结构（`event` / `type` / `content`）。
-
-**注意**：V2 的 `/v2/query`、`/v2/retrieve`、`/v2/generate`、`/v2/rerank`、`/v2/traces/*`、`/v2/knowledge-bases/{kb_id}/evaluate` 等少数端点直接返回业务对象（**没有外层 `{code, message, data}` 包装**），调用方需以 HTTP 状态码判定成功与否。带 `ApiResponse` 包装的端点在表格里会显式标 `ApiResponse[T]`。
+> **SSE 流式接口**（`/api/v2/sessions/{session_id}/chat`）**不二次包装**，事件体保留自身结构（`event` / `type` / `content`）。
 
 ### 错误码
 
@@ -110,15 +101,15 @@
 { "status": "ok" }
 ```
 
-> 该端点 **不走** `ApiResponse` 包装，仅供探针 / 网关 / k8s liveness 用。
+> 该端点 **不走** 错误包装，仅供探针 / 网关 / k8s liveness 用。
 
 ---
 
-## V1 业务接口
+## V2 接口
 
-> **统一前缀**：`/api/v1`
+> **统一前缀**：`/api/v2`。V2 是 AgenticCore 的**唯一接口**，覆盖会话管理、知识库与文件管理、完整 RAG 链路、流式对话及可观测性。
 
-### 会话 `/api/v1/sessions`
+### 会话 `/api/v2/sessions`
 
 | 方法 | 路径 | 用途 | TaskID |
 |---|---|---|---|
@@ -130,7 +121,7 @@
 | `GET` | `/sessions/{session_id}/messages` | 历史消息（游标翻页） | SES-06 |
 | `POST` | `/sessions/{session_id}/summarize` | 触发异步摘要 | SES-08 |
 
-#### POST `/api/v1/sessions`
+#### POST `/api/v2/sessions`
 
 创建一个新对话会话。`title` 可选；不传时，等待首条对话后由 SES-07 异步生成。
 
@@ -140,26 +131,22 @@
 { "title": "气象问答测试" }
 ```
 
-**响应** `201 Created` — `ApiResponse[SessionDetail]`：
+**响应** `201 Created`：
 
 ```json
 {
-  "code": 0,
-  "message": "success",
-  "data": {
-    "id": "5d2d9b7e-9c0a-4a3f-9be0-83a3a8d65f2a",
-    "title": "气象问答测试",
-    "summary": null,
-    "summarized_at": null,
-    "message_count": 0,
-    "metadata": null,
-    "created_at": "2026-06-24T03:21:00Z",
-    "updated_at": "2026-06-24T03:21:00Z"
-  }
+  "id": "5d2d9b7e-9c0a-4a3f-9be0-83a3a8d65f2a",
+  "title": "气象问答测试",
+  "summary": null,
+  "summarized_at": null,
+  "message_count": 0,
+  "metadata": null,
+  "created_at": "2026-06-24T03:21:00Z",
+  "updated_at": "2026-06-24T03:21:00Z"
 }
 ```
 
-#### GET `/api/v1/sessions`
+#### GET `/api/v2/sessions`
 
 分页列表，按 `updated_at` **倒序**。
 
@@ -170,34 +157,30 @@
 | `page` | int | 1 | ≥1 | 页码 |
 | `page_size` | int | 20 | 1~100 | 每页条数 |
 
-**响应** — `ApiResponse[SessionListResponse]`：
+**响应**：
 
 ```jsonc
 {
-  "code": 0,
-  "message": "success",
-  "data": {
-    "items": [
-      {
-        "id": "5d2d9b7e-...",
-        "title": "气象问答测试",
-        "summary_snippet": "本次会话讨论了…（前 80 字）",
-        "message_count": 12,
-        "updated_at": "2026-06-24T03:30:00Z"
-      }
-    ],
-    "page": 1,
-    "page_size": 20,
-    "total": 1
-  }
+  "items": [
+    {
+      "id": "5d2d9b7e-...",
+      "title": "气象问答测试",
+      "summary_snippet": "本次会话讨论了…（前 80 字）",
+      "message_count": 12,
+      "updated_at": "2026-06-24T03:30:00Z"
+    }
+  ],
+  "page": 1,
+  "page_size": 20,
+  "total": 1
 }
 ```
 
-#### GET `/api/v1/sessions/{session_id}`
+#### GET `/api/v2/sessions/{session_id}`
 
-返回 `ApiResponse[SessionDetail]`（字段同 POST 响应）。不存在返回 `404` + `code=40400`。
+返回 `SessionDetail`（字段同 POST 响应）。不存在返回 `404` + `code=40400`。
 
-#### PATCH `/api/v1/sessions/{session_id}`
+#### PATCH `/api/v2/sessions/{session_id}`
 
 仅允许修改 `title`（`extra="forbid"`，传其他字段直接 `400/40001`）。
 
@@ -205,11 +188,11 @@
 { "title": "气象问答 - 北京暴雨" }
 ```
 
-#### DELETE `/api/v1/sessions/{session_id}`
+#### DELETE `/api/v2/sessions/{session_id}`
 
-物理删除会话及其全部消息。**Milvus / Neo4j 数据不受影响**。返回 `ApiResponse[null]`，`message = "会话已删除"`。
+物理删除会话及其全部消息。**Milvus / Neo4j 数据不受影响**。返回 `null`，`message = "会话已删除"`。
 
-#### GET `/api/v1/sessions/{session_id}/messages`
+#### GET `/api/v2/sessions/{session_id}/messages`
 
 游标翻页历史消息，按 `created_at` **正序**。
 
@@ -220,49 +203,41 @@
 | `limit` | int | 20 | 1~100 | 每页条数 |
 | `before` | UUID | — | — | 游标：返回该消息 ID **之前（更早）** 的消息 |
 
-**响应** — `ApiResponse[MessageListResponse]`：
+**响应**：
 
 ```jsonc
 {
-  "code": 0,
-  "message": "success",
-  "data": {
-    "items": [
-      {
-        "id": "msg_uuid",
-        "role": "user",           // system | user | assistant | tool
-        "content": "北京下周天气如何？",
-        "tool_calls": null,
-        "created_at": "2026-06-24T03:25:00Z"
-      }
-    ],
-    "has_more": false,
-    "next_before": null           // 向前翻页用的游标 = items 首条 id
-  }
+  "items": [
+    {
+      "id": "msg_uuid",
+      "role": "user",           // system | user | assistant | tool
+      "content": "北京下周天气如何？",
+      "tool_calls": null,
+      "created_at": "2026-06-24T03:25:00Z"
+    }
+  ],
+  "has_more": false,
+  "next_before": null           // 向前翻页用的游标 = items 首条 id
 }
 ```
 
-#### POST `/api/v1/sessions/{session_id}/summarize`
+#### POST `/api/v2/sessions/{session_id}/summarize`
 
 立即返回 `202 Accepted` + Celery `task_id`，后台异步生成 ≤200 字摘要写到 `summary` / `summarized_at`。
 
-**响应** `202` — `ApiResponse[SummarizeResponse]`：
+**响应** `202`：
 
 ```json
-{
-  "code": 0,
-  "message": "摘要生成任务已提交",
-  "data": { "task_id": "celery-abcdef-..." }
-}
+{ "task_id": "celery-abcdef-..." }
 ```
 
 Celery 不可达 → `503` + `code=50300`。
 
 ---
 
-### 对话 `/api/v1/chat/stream`
+### 流式对话 `/api/v2/sessions/{session_id}/chat`
 
-#### POST `/api/v1/chat/stream`
+#### POST `/api/v2/sessions/{session_id}/chat`
 
 **SSE 流式对话**，基于 LangGraph ReAct（`call_model → tools → call_model` 循环），实时下行文本与工具调用控制流。
 
@@ -270,11 +245,12 @@ Celery 不可达 → `503` + `code=50300`。
 
 ```json
 {
-  "session_id": "5d2d9b7e-...",
   "content": "北京最近天气怎么样？",
   "kb_ids": ["b08b1c..."]   // 可选；不传走默认行为；空数组表示「禁用 KB 检索」
 }
 ```
+
+> `session_id` 同时出现在路径和请求体中时，二者必须一致。
 
 **响应**：`Content-Type: text/event-stream`，事件结构如下：
 
@@ -309,7 +285,7 @@ data: {"event":"message","type":"done"}
 > **前端解析**（JavaScript）：
 
 ```js
-const src = new EventSource(`/api/v1/chat/stream?...`);
+const src = new EventSource(`/api/v2/sessions/{session_id}/chat?...`);
 src.addEventListener("message", e => {
   const p = JSON.parse(e.data);
   if (p.type === "text") appendToken(p.content);
@@ -324,7 +300,7 @@ src.addEventListener("control", e => {
 
 ---
 
-### 知识库 `/api/v1/knowledge-bases`
+### 知识库 `/api/v2/knowledge-bases`
 
 | 方法 | 路径 | 用途 | TaskID |
 |---|---|---|---|
@@ -334,7 +310,7 @@ src.addEventListener("control", e => {
 | `PATCH` | `/knowledge-bases/{kb_id}` | 更新 | KB-04 |
 | `DELETE` | `/knowledge-bases/{kb_id}` | 删除（清理 Milvus + Neo4j） | KB-05 |
 
-#### POST `/api/v1/knowledge-bases`
+#### POST `/api/v2/knowledge-bases`
 
 同步完成 **PG 写入 + Milvus Collection 创建**；任一失败整体回滚。
 
@@ -358,40 +334,36 @@ src.addEventListener("control", e => {
 }
 ```
 
-**响应** `201` — `ApiResponse[KnowledgeBaseDetail]`：
+**响应** `201`：
 
 ```jsonc
 {
-  "code": 0,
-  "message": "success",
-  "data": {
-    "id": "b08b1c...",
-    "name": "气象知识库",
-    "description": "全国气象月报与年报",
-    "embedding_dim": 4096,
-    "chunk_size": 512,
-    "chunk_overlap": 64,
-    "status": "active",         // active | building | error
-    "file_count": 0,
-    "chunk_count": 0,
-    "entity_count": 0,
-    "retrieval_config": null,
-    "created_at": "2026-06-24T03:21:00Z"
-  }
+  "id": "b08b1c...",
+  "name": "气象知识库",
+  "description": "全国气象月报与年报",
+  "embedding_dim": 4096,
+  "chunk_size": 512,
+  "chunk_overlap": 64,
+  "status": "active",         // active | building | error
+  "file_count": 0,
+  "chunk_count": 0,
+  "entity_count": 0,
+  "retrieval_config": null,
+  "created_at": "2026-06-24T03:21:00Z"
 }
 ```
 
 **错误**：`name` 冲突 → `409` + `code=40900`。
 
-#### GET `/api/v1/knowledge-bases`
+#### GET `/api/v2/knowledge-bases`
 
-分页列表，按 `created_at` **倒序**。响应 `ApiResponse[KnowledgeBaseListResponse]`；列表项**不含** `entity_count`（避免每条都查 Neo4j）。
+分页列表，按 `created_at` **倒序**。响应 `KnowledgeBaseListResponse`；列表项**不含** `entity_count`（避免每条都查 Neo4j）。
 
-#### GET `/api/v1/knowledge-bases/{kb_id}`
+#### GET `/api/v2/knowledge-bases/{kb_id}`
 
 详情接口，会**实时查 Neo4j** 取 `entity_count`。
 
-#### PATCH `/api/v1/knowledge-bases/{kb_id}`
+#### PATCH `/api/v2/knowledge-bases/{kb_id}`
 
 可改字段：`name` / `description` / `retrieval_config`（HRE-06 知识库级检索默认配置）。**`embedding_dim` / `chunk_size` / `chunk_overlap` 创建后只读**，传入 → `400/40001`（Pydantic `extra="forbid"`）。
 
@@ -402,13 +374,13 @@ src.addEventListener("control", e => {
 
 至少需要传入 `name / description / retrieval_config` **之一**，否则 `400/40001`。
 
-#### DELETE `/api/v1/knowledge-bases/{kb_id}`
+#### DELETE `/api/v2/knowledge-bases/{kb_id}`
 
 完全清理 KB。**严格按 PRD 顺序**：Milvus drop → PG delete → Neo4j delete。不可撤销。
 
 ---
 
-### 文件 `/api/v1/knowledge-bases/{kb_id}/files`
+### 文件 `/api/v2/knowledge-bases/{kb_id}/files`
 
 | 方法 | 路径 | 用途 | TaskID |
 |---|---|---|---|
@@ -418,22 +390,22 @@ src.addEventListener("control", e => {
 | `DELETE` | `/files/{file_id}` | 删除（清 Milvus/Neo4j/磁盘） | FILE-04 |
 | `POST` | `/files/{file_id}/reindex` | 重新入库 | FILE-05 |
 
-#### POST `/api/v1/knowledge-bases/{kb_id}/files`
+#### POST `/api/v2/knowledge-bases/{kb_id}/files`
 
 - **Content-Type**：`multipart/form-data`
 - **表单字段**：`file`（必填，文件）
 
-返回 `201` + `ApiResponse[FileDetail]`，初始状态 `status=pending` / `progress=0`，**不等入库完成**。前端按 **2s 轮询** `GET /files/{file_id}` 观察进度。
+返回 `201` + `FileDetail`，初始状态 `status=pending` / `progress=0`，**不等入库完成**。前端按 **2s 轮询** `GET /files/{file_id}` 观察进度。
 
 **错误**：
 - 超出 `MAX_FILE_SIZE_MB` → `413` + `code=41300`
 - 不支持的格式 / 编码无法识别 → `415` + `code=41500`
 
-#### GET `/api/v1/knowledge-bases/{kb_id}/files`
+#### GET `/api/v2/knowledge-bases/{kb_id}/files`
 
 分页列表（不返回 `error_message` / `celery_task_id` / `doc_metadata`，要看走详情）。
 
-#### GET `/api/v1/knowledge-bases/{kb_id}/files/{file_id}`
+#### GET `/api/v2/knowledge-bases/{kb_id}/files/{file_id}`
 
 返回完整 `FileDetail`：
 
@@ -450,19 +422,15 @@ src.addEventListener("control", e => {
 | `celery_task_id` | str\|null | |
 | `created_at` / `completed_at` | datetime | |
 
-#### DELETE `/api/v1/knowledge-bases/{kb_id}/files/{file_id}`
+#### DELETE `/api/v2/knowledge-bases/{kb_id}/files/{file_id}`
 
 清理顺序：revoke Celery → Milvus → Neo4j → PG → 磁盘。
 
-#### POST `/api/v1/knowledge-bases/{kb_id}/files/{file_id}/reindex`
+#### POST `/api/v2/knowledge-bases/{kb_id}/files/{file_id}/reindex`
 
 重新入库：清旧切片 + 状态重置 + 触发新 Celery 任务。磁盘文件不存在 → `404` 提示重新上传。
 
 ---
-
-## V2 检索增强接口
-
-> **统一前缀**：`/api/v2`。V2 是 AgenticCore 的**主推接口**，覆盖完整 RAG 链路与可观测性。
 
 ### POST `/api/v2/query` — 统一查询
 
@@ -481,7 +449,7 @@ src.addEventListener("control", e => {
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `query` | string | ✅ | 1~2000 字符 |
-| `session_id` | UUID\|null | — | 关联会话（用于历史窗口） |
+| `session_id` | UUID\|null | — | 关联会话 ID；非空时本轮 user/assistant 消息会写入会话消息历史，刷新后可从 `GET /api/v2/sessions/{id}/messages` 恢复；会话不存在返回 404。为空时作为一次性查询，不写历史 |
 | `kb_ids` | UUID[]\|null | — | 限定知识库；本期仅取 `kb_ids[0]` |
 | `options` | object | — | 查询选项，见下表 |
 
@@ -512,7 +480,7 @@ src.addEventListener("control", e => {
 }
 ```
 
-**响应**（直接返回 `QueryResponse`，**不走 `ApiResponse` 包装**）：
+**响应**（直接返回 `QueryResponse`）：
 
 ```jsonc
 {
@@ -567,7 +535,7 @@ src.addEventListener("control", e => {
 | `rerank` | bool | — | true | |
 | `similarity_threshold` | float\|null | — | null | 0~1 |
 
-**响应**（直接返回，无 `ApiResponse` 包装）：
+**响应**（直接返回）：
 
 ```jsonc
 {
@@ -709,28 +677,24 @@ OBS-03 聚合统计接口；从 `query_analytics` 快照表单次 SQL 聚合所�
 | `end_date` | date | 今天 | 统计结束日（含） |
 | `kb_id` | UUID | — | 按知识库过滤 |
 
-**响应** — `ApiResponse[AnalyticsResponse]`：
+**响应** — `AnalyticsResponse`：
 
 ```jsonc
 {
-  "code": 0,
-  "message": "success",
-  "data": {
-    "total_queries": 1842,
-    "avg_latency_ms": 3201.4,
-    "avg_confidence": 0.7321,
-    "low_confidence_rate": 0.1124,        // confidence < 0.5 占比
-    "tool_usage": {
-      "graph_rag_triggered": 0.42,        // 各工具被触发的查询占比
-      "bm25_contributed": 0.68,
-      "faithfulness_check_triggered": 0.12
-    },
-    "token_consumption": { "total_tokens": 12483921 },
-    "avg_react_steps": 2.31,
-    "error_rate": 0.0034,
-    "start_date": "2026-06-17",
-    "end_date": "2026-06-24"
-  }
+  "total_queries": 1842,
+  "avg_latency_ms": 3201.4,
+  "avg_confidence": 0.7321,
+  "low_confidence_rate": 0.1124,        // confidence < 0.5 占比
+  "tool_usage": {
+    "graph_rag_triggered": 0.42,        // 各工具被触发的查询占比
+    "bm25_contributed": 0.68,
+    "faithfulness_check_triggered": 0.12
+  },
+  "token_consumption": { "total_tokens": 12483921 },
+  "avg_react_steps": 2.31,
+  "error_rate": 0.0034,
+  "start_date": "2026-06-17",
+  "end_date": "2026-06-24"
 }
 ```
 
@@ -821,16 +785,16 @@ OBS-03 聚合统计接口；从 `query_analytics` 快照表单次 SQL 聚合所�
 
 ```bash
 # 1) 建知识库
-curl -s -X POST 127.0.0.1:8000/api/v1/knowledge-bases \
+curl -s -X POST 127.0.0.1:8000/api/v2/knowledge-bases \
      -H 'Content-Type: application/json' \
      -d '{"name":"气象库","embedding_dim":4096,"chunk_size":512,"chunk_overlap":64}'
 
 # 2) 上传文件 → 拿 file_id
-curl -s -X POST 127.0.0.1:8000/api/v1/knowledge-bases/<kb_id>/files \
+curl -s -X POST 127.0.0.1:8000/api/v2/knowledge-bases/<kb_id>/files \
      -F file=@./weather.pdf
 
 # 3) 轮询入库进度（2s 间隔）
-curl -s 127.0.0.1:8000/api/v1/knowledge-bases/<kb_id>/files/<file_id>
+curl -s 127.0.0.1:8000/api/v2/knowledge-bases/<kb_id>/files/<file_id>
 
 # 4) status=completed 后做查询
 curl -s -X POST 127.0.0.1:8000/api/v2/query \
@@ -842,13 +806,13 @@ curl -s -X POST 127.0.0.1:8000/api/v2/query \
 
 ```bash
 # 1) 建会话
-curl -s -X POST 127.0.0.1:8000/api/v1/sessions -d '{}' \
+curl -s -X POST 127.0.0.1:8000/api/v2/sessions -d '{}' \
      -H 'Content-Type: application/json'
 
 # 2) 起 SSE
-curl -N -X POST 127.0.0.1:8000/api/v1/chat/stream \
+curl -N -X POST 127.0.0.1:8000/api/v2/sessions/<sid>/chat \
      -H 'Content-Type: application/json' \
-     -d '{"session_id":"<sid>","content":"北京天气","kb_ids":["<kb_id>"]}'
+     -d '{"content":"北京天气","kb_ids":["<kb_id>"]}'
 ```
 
 ### 3. 查 trace + 看聚合指标
@@ -862,7 +826,7 @@ curl -s '127.0.0.1:8000/api/v2/analytics?start_date=2026-06-17&end_date=2026-06-
 
 ## 维护说明
 
-- 本文档为**项目接口的真相来源**之一；新增 / 改动 endpoint **必须同步更新本文件**，并跑一遍 [scripts/v2_smoke.py](../scripts/v2_smoke.py) / [scripts/v1_5_smoke.py](../scripts/v1_5_smoke.py) 校验。
+- 本文档为**项目接口的真相来源**之一；新增 / 改动 endpoint **必须同步更新本文件**，并跑一遍 [scripts/v2_smoke.py](../scripts/v2_smoke.py) 校验。
 - Schema 字段以 [app/schemas/](../app/schemas/) 下 Pydantic 模型为准；本文件若与 Schema 出现分歧，**以代码为准**并提 issue 修复文档。
 - 错误码新增 → 同步 [app/api/error_codes.py](../app/api/error_codes.py) + [app/api/exceptions.py](../app/api/exceptions.py) 的 `HTTP_STATUS_BY_CODE`。
 - 在线交互式文档：应用启动后访问 [`/docs`](http://127.0.0.1:8000/docs)（FastAPI Swagger UI）/ [`/redoc`](http://127.0.0.1:8000/redoc)。
