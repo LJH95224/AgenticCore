@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 
 class ChatRequest(BaseModel):
-    """POST /api/v1/chat/stream 请求体（API-02 + KB-06）。"""
+    """POST /api/v2/sessions/{session_id}/chat 请求体（API-02 + KB-06）。"""
 
     session_id: uuid.UUID = Field(..., description="会话 ID")
     content: str = Field(..., min_length=1, description="用户输入的消息文本")

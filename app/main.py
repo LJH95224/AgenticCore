@@ -20,7 +20,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import bindparam, text
 
 from app.api.exceptions import register_exception_handlers
-from app.api.v1.router import router as v1_router
 from app.api.v2.router import router as v2_router
 from app.core.config import get_settings
 from app.core.logging import setup_logging
@@ -216,7 +215,6 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
 
     # 路由挂载
-    app.include_router(v1_router)
     app.include_router(v2_router)
 
     # 健康检查

@@ -25,7 +25,7 @@ DEFAULT_CHUNK_OVERLAP = 64
 
 
 class KnowledgeBaseCreateRequest(BaseModel):
-    """POST /api/v1/knowledge-bases 请求体（KB-01）。
+    """POST /api/v2/knowledge-bases 请求体（KB-01）。
 
     `name` 必填、全局唯一；其余字段缺省使用 PRD 推荐值。
     `embedding_dim` 创建后不可改 —— Update 接口（KB-04）会拦截。
@@ -71,7 +71,7 @@ class KnowledgeBaseCreateRequest(BaseModel):
 
 
 class KnowledgeBaseUpdateRequest(BaseModel):
-    """PATCH /api/v1/knowledge-bases/{kb_id} 请求体（KB-04 + HRE-06）。
+    """PATCH /api/v2/knowledge-bases/{kb_id} 请求体（KB-04 + HRE-06）。
 
     PRD 明确：`embedding_dim` / `chunk_size` / `chunk_overlap` 创建后只读，
     传入直接 422（借 extra="forbid"）。

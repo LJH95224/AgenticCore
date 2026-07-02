@@ -100,8 +100,7 @@ app/
 │   ├── deps.py          # 通用依赖
 │   ├── exceptions.py    # 统一异常 → {code, message, data}
 │   ├── error_codes.py
-│   ├── v1/              # 旧 API：会话 / 消息 / 知识库 / 文件
-│   └── v2/              # 新 API：query / retrieve / generate / rerank / traces / analytics / evaluations
+│   └── v2/              # 唯一 API：sessions / knowledge-bases / kb_files / query / retrieve / generate / rerank / traces / analytics / evaluations
 ├── core/                # config / logging / async_utils（超时与并发工具）
 ├── db/                  # SQLAlchemy 异步引擎
 ├── llm/                 # LiteLLM 客户端封装
@@ -110,7 +109,7 @@ app/
 ├── rag/                 # Milvus / embedding / hybrid_retriever / reranker / citation / 自检 / RAGAS
 ├── observability/       # Trace + analytics 聚合
 ├── models/              # SQLAlchemy ORM 模型
-├── schemas/             # Pydantic 入参 / 出参（按 v1 / v2 分目录）
+├── schemas/             # Pydantic 入参 / 出参（v2/ 下按域分文件；顶层仅保留 response.py 供错误信封）
 ├── services/            # 业务编排（chat / kb / kb_file / session）
 ├── tasks/               # Celery 应用 + 各任务
 └── tools/               # Agent 工具注册中心
@@ -153,7 +152,6 @@ alembic revision --autogenerate -m "add foo column"
 
 # Smoke / 评估
 python scripts/v2_smoke.py
-python scripts/v1_5_smoke.py
 python scripts/eval_compare.py
 ```
 
@@ -163,7 +161,7 @@ python scripts/eval_compare.py
 
 ### 5.1 新增 endpoint
 
-1. 在 [app/schemas/v2/](app/schemas/v2/)（或 [app/schemas/](app/schemas/) 的 V1 子模块）写 `XxxRequest` / `XxxResponse`。
+1. 在 [app/schemas/v2/](app/schemas/v2/) 写 `XxxRequest` / `XxxResponse`。
 2. 在 [app/api/v2/endpoints/](app/api/v2/endpoints/) 加 `xxx.py`，写 `router = APIRouter()` + 端点函数。
 3. 在 [app/api/v2/router.py](app/api/v2/router.py) `include_router`。
 4. 业务编排放 [app/services/](app/services/)，**endpoint 内不写复杂逻辑**。
@@ -213,7 +211,7 @@ python scripts/eval_compare.py
 - 全量跑 `pytest -q`；CI 风格容忍 warning。
 - 重要的回归测试组：
   - `tests/test_v2_t*.py` — V2 端点 / 工程项
-  - `tests/test_v1_5_*.py` — V1.5 端点
+  - `tests/test_v2_sessions_endpoints.py` / `test_v2_kb_endpoints.py` / `test_v2_kb_file_endpoints.py` / `test_v2_query_persistence.py` — V2 域端点
   - `tests/test_kb_service.py` / `tests/test_kb_file_service.py` — 服务层
 - **新增 endpoint 必须至少有 1 个端点级测试**。
 - 测试用 `pytest_asyncio` 跑异步；fixture 起干净 PG / Milvus / Neo4j 见 [tests/conftest.py](tests/conftest.py)（如有）。

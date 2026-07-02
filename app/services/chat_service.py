@@ -29,7 +29,7 @@ from app.agent.runner import (
 from app.core.config import get_settings
 from app.models.message import ChatMessage
 from app.models.session import ChatSession
-from app.schemas.chat import (
+from app.schemas.v2.chat import (
     DoneEvent,
     SSEEvent,
     TextEvent,
@@ -228,6 +228,48 @@ async def stream_chat(
                 yield DoneEvent()
     finally:
         reset_current_kb_ids(token)
+
+
+# ──────────────── 公开会话历史接口（供 V2 query / chat 复用） ────────────────
+
+
+async def load_history_for_session(
+    db: AsyncSession, session_id: uuid.UUID
+) -> list[dict]:
+    """加载会话历史窗口（SES-09），供本轮推理使用。
+
+    包装 _load_history：system 全保留，非 system 取最近
+    CONTEXT_WINDOW_MESSAGES 条。返回 OpenAI dict 格式。
+    """
+    return await _load_history(db, session_id)
+
+
+async def append_session_message(
+    db: AsyncSession,
+    session_id: uuid.UUID,
+    *,
+    role: str,
+    content: str | None,
+    tool_calls: list | None = None,
+) -> ChatMessage:
+    """写一条会话消息 + 维护 message_count / updated_at。
+
+    包装 _append_message：写消息后单独 commit，避免后续异常丢消息。
+    """
+    return await _append_message(
+        db, session_id, role=role, content=content, tool_calls=tool_calls
+    )
+
+
+async def maybe_trigger_session_title_task(
+    db: AsyncSession, session_id: uuid.UUID
+) -> None:
+    """首轮 AI 回复后判断是否触发标题生成任务（SES-07）。
+
+    包装 _maybe_trigger_title_task：条件不满足时静默跳过，
+    Celery 不可达仅 warning 不抛错。
+    """
+    await _maybe_trigger_title_task(db, session_id)
 
 
 # ──────────────── SES-07 标题异步触发 ────────────────

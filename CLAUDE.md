@@ -48,8 +48,7 @@ app/
 │   ├── deps.py            # 通用依赖（get_db）
 │   ├── exceptions.py      # 统一异常 → {code, message, data}
 │   ├── error_codes.py
-│   ├── v1/                # 旧 API：会话 / 消息 / 知识库 / 文件
-│   └── v2/                # 新 API：query / retrieve / generate / rerank / traces / analytics / evaluations
+│   └── v2/                # 唯一 API：sessions / knowledge-bases / kb_files / query / retrieve / generate / rerank / traces / analytics / evaluations
 ├── core/                  # config / logging / async_utils（超时与并发工具）
 ├── db/                    # SQLAlchemy 异步引擎
 ├── llm/                   # LiteLLM 客户端封装
@@ -58,15 +57,15 @@ app/
 ├── rag/                   # Milvus / embedding / hybrid_retriever / reranker / citation / 答案自检 / RAGAS
 ├── observability/         # Trace + analytics 聚合
 ├── models/                # SQLAlchemy ORM 模型
-├── schemas/               # Pydantic 入参 / 出参（按 v1 / v2 分目录）
+├── schemas/               # Pydantic 入参 / 出参（v2/ 下按域分文件；旧 v1 顶层 schema 已删除，仅保留 response.py 供错误信封）
 ├── services/              # 业务编排（chat / kb / kb_file / session）
 ├── tasks/                 # Celery 应用 + 各任务
 └── tools/                 # Agent 工具注册中心（weather_parser / script_runner / search_knowledge_base / query_knowledge_graph）
 
 alembic/                   # 数据库迁移（baseline_v2 + p1_9_kb_deletion_compensation_status）
 docker-compose/            # PG / Redis / Milvus（etcd + minio + standalone）/ Neo4j 编排
-scripts/                   # smoke / 评估 / 入库脚本（rag_ingest / v2_smoke / v1_5_smoke 等）
-tests/                     # 54+ 测试文件，按层级与版本分组（v1_5_* / v2_t*）
+scripts/                   # smoke / 评估 / 入库脚本（rag_ingest / v2_smoke 等）
+tests/                     # 测试文件，按域分组（v2_t* / v2_sessions / v2_kb / v2_query_persistence 等）
 uploads/                   # 文件上传根目录（按 {kb_id}/{file_id}/ 分层）
 data/                      # 示例 / 评估数据
 ```
@@ -153,8 +152,7 @@ alembic revision --autogenerate -m "add foo column"   # 生成新迁移
 ```
 
 ### 5.7 Smoke / 评估脚本
-- [scripts/v2_smoke.py](scripts/v2_smoke.py) — V2 端到端冒烟
-- [scripts/v1_5_smoke.py](scripts/v1_5_smoke.py) / [scripts/v1_5_s3_smoke.py](scripts/v1_5_s3_smoke.py) — V1.5 端到端
+- [scripts/v2_smoke.py](scripts/v2_smoke.py) — V2 端到端冒烟（含 query 会话持久化用例）
 - [scripts/rag_ingest.py](scripts/rag_ingest.py) — 手动入库
 - [scripts/eval_compare.py](scripts/eval_compare.py) — 评估对比
 - 其它：`agent_smoke.py` / `llm_smoke.py` / `kg_smoke.py` / `rag_smoke.py` / `embedding_test.py`
@@ -205,14 +203,20 @@ alembic revision --autogenerate -m "add foo column"   # 生成新迁移
 
 ## 7. API 速查
 
-### V1（旧）`/api/v1`
-- `sessions` — 会话 CRUD
-- `chat` — SSE 对话流
-- `knowledge_bases` — 知识库 CRUD
-- `kb_files` — 文件上传与状态
+> 统一前缀 `/api/v2`（V1 已删除）。所有成功响应**直接返回业务对象**，错误统一 `{code, message, data:null}`。
 
-### V2（新）`/api/v2`
-- `query` — **统一查询接口**（推荐使用，完整链路）
+### 会话与对话
+- `sessions` — 会话 CRUD
+- `sessions/{id}/messages` — 历史消息（游标翻页）
+- `sessions/{id}/chat` — SSE 流式 ReAct 对话
+- `sessions/{id}/summarize` — 触发异步摘要
+
+### 知识库与文件
+- `knowledge-bases` — 知识库 CRUD
+- `knowledge-bases/{kb_id}/files` — 文件上传 / 列表 / 详情 / 删除 / 重建入库
+
+### 检索增强与可观测性
+- `query` — **统一查询接口**（推荐使用，完整链路；传 `session_id` 持久化会话历史）
 - `retrieve` — 仅检索（不生成）
 - `generate` — 仅 LLM 生成
 - `rerank` — 仅精排

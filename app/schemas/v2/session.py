@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class SessionCreateRequest(BaseModel):
-    """POST /api/v1/sessions 请求体（SES-01）。
+    """POST /api/v2/sessions 请求体（SES-01）。
 
     `title` 可选；不传则由后续 SES-07 异步任务生成。
     """
@@ -39,7 +39,7 @@ class SessionCreateRequest(BaseModel):
 
 
 class SessionUpdateRequest(BaseModel):
-    """PATCH /api/v1/sessions/{sid} 请求体（SES-04）。
+    """PATCH /api/v2/sessions/{sid} 请求体（SES-04）。
 
     仅 `title` 字段可手动修改（PRD 明确：其余元数据由系统维护）。
     `extra="forbid"` 会让传入其他字段（如试图改 summary / message_count）
@@ -135,25 +135,3 @@ class SessionListResponse(BaseModel):
     page: int = Field(..., ge=1, description="当前页码（从 1 起）")
     page_size: int = Field(..., ge=1, le=100, description="每页条数")
     total: int = Field(..., ge=0, description="总数")
-
-
-# ──────────────── 向后兼容（旧别名） ────────────────
-
-
-# 旧 `CreateSessionResponse{id, created_at}` 仍被外部代码 import，
-# 这里保留同名导出，但底层换成 SessionDetail（多字段，老测试 `"id" in data`
-# 仍然成立）。S2 阶段如确认无外部引用可删除此别名。
-CreateSessionResponse = SessionDetail
-
-
-# ──────────────── 兼容旧导出 ────────────────
-
-
-class SessionInfo(BaseModel):
-    """会话基础信息（仅内部脚本可能引用，保留避免破坏）。"""
-
-    id: uuid.UUID
-    created_at: datetime
-    db_metadata: dict | None = Field(None, alias="metadata")
-
-    model_config = ConfigDict(from_attributes=True, populate_by_name=True)

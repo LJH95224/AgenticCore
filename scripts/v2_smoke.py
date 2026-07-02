@@ -96,7 +96,7 @@ async def _wait_completion(client: httpx.AsyncClient, kb_id: str, file_id: str) 
     last = -1
     last_change = time.time()
     while time.time() < deadline:
-        r = await client.get(f"/api/v1/knowledge-bases/{kb_id}/files/{file_id}")
+        r = await client.get(f"/api/v2/knowledge-bases/{kb_id}/files/{file_id}")
         d = _ensure(r)
         if d["progress"] != last:
             logger.info(
@@ -162,7 +162,7 @@ async def run(args) -> None:
         # ──────── 1) 建 KB ────────
         kb_name = f"v2-smoke-{int(time.time())}"
         r = await client.post(
-            "/api/v1/knowledge-bases",
+            "/api/v2/knowledge-bases",
             json={"name": kb_name, "description": "集成 smoke"},
         )
         kb = _ensure(r)
@@ -176,7 +176,7 @@ async def run(args) -> None:
             "bm25_enable": True,
         }
         r = await client.patch(
-            f"/api/v1/knowledge-bases/{kb_id}",
+            f"/api/v2/knowledge-bases/{kb_id}",
             json={"retrieval_config": retrieval_config},
         )
         d = _ensure(r)
@@ -195,7 +195,7 @@ async def run(args) -> None:
 
         with open(doc, "rb") as f:
             r = await client.post(
-                f"/api/v1/knowledge-bases/{kb_id}/files",
+                f"/api/v2/knowledge-bases/{kb_id}/files",
                 files={"file": (doc.name, f, _mime_for(doc))},
             )
         d = _ensure(r)
@@ -225,7 +225,7 @@ async def run(args) -> None:
             logger.warning("[3a] ⚠ IDP-05 doc_metadata 为空（可能 LLM 软失败）")
 
         # ──────── 4) 文件列表（FILE-02）：summary_brief 暴露验证 ────────
-        r = await client.get(f"/api/v1/knowledge-bases/{kb_id}/files")
+        r = await client.get(f"/api/v2/knowledge-bases/{kb_id}/files")
         d = _ensure(r)
         items = d.get("items", [])
         assert items and items[0].get("id") == file_id
@@ -330,6 +330,36 @@ async def run(args) -> None:
                 logger.warning("  ⚠ 自检软失败 skipped（可能 LLM 超时）")
         else:
             logger.info("[5d] 已跳过自检（--skip-faithfulness）")
+
+        # ──────── 5e) query 会话持久化：带 session_id 写历史 ────────
+        logger.info("[5e] query 会话持久化：带 session_id 写 user/assistant 消息")
+        # 建会话
+        r = await client.post("/api/v2/sessions", json={"title": "smoke-持久化"})
+        sess = _ensure(r)
+        sid = sess["id"]
+        # 带 session_id 查询
+        r = await client.post(
+            "/api/v2/query",
+            json={
+                "kb_ids": [kb_id],
+                "query": "这份文档的核心结论是什么？",
+                "session_id": sid,
+                "options": {},
+            },
+        )
+        resp_e = _ensure(r)
+        _assert_v2_query_response("5e", resp_e)
+        # 验证消息已写入会话历史
+        r = await client.get(f"/api/v2/sessions/{sid}/messages")
+        msgs = _ensure(r)
+        roles = [m["role"] for m in msgs.get("items", [])]
+        assert "user" in roles and "assistant" in roles, f"消息未持久化: roles={roles}"
+        logger.info(
+            "  ✓ 会话消息已持久化 roles=%s user_len=%d assistant_len=%d",
+            roles,
+            len(next((m["content"] for m in msgs["items"] if m["role"] == "user"), "")),
+            len(next((m["content"] for m in msgs["items"] if m["role"] == "assistant"), "")),
+        )
 
         # ──────── 6) Trace 链路完整性 ────────
         logger.info("[6] 验 Trace step 链完整")
@@ -513,7 +543,7 @@ async def run(args) -> None:
         # ──────── 7) 清理 ────────
         if not args.skip_cleanup:
             logger.info("[7] 清理 KB（Milvus + PG + Neo4j 三联）")
-            r = await client.delete(f"/api/v1/knowledge-bases/{kb_id}")
+            r = await client.delete(f"/api/v2/knowledge-bases/{kb_id}")
             assert r.status_code in (200, 204), f"KB 删失败 {r.status_code}"
             logger.info("[7] KB 已删 ✓")
         else:

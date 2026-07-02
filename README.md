@@ -27,9 +27,9 @@
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│                       FastAPI（v1 + v2）                      │
-│   /api/v1/{sessions,chat,knowledge_bases,kb_files}            │
-│   /api/v2/{query,retrieve,generate,rerank,traces,analytics}   │
+│                         FastAPI（v2）                         │
+│   /api/v2/{sessions,knowledge-bases,query,retrieve,generate,  │
+│           rerank,traces,analytics,evaluations}                │
 └───────────────────────────┬──────────────────────────────────┘
                             │
               ┌─────────────┴─────────────┐
@@ -162,27 +162,38 @@ Worker 负责：文件入库管道 / 会话标题摘要 / RAGAS 评估 / 卡死�
 
 ## 📚 API 速查
 
-### V1（旧）`/api/v1`
+> 统一前缀 `/api/v2`。所有成功响应**直接返回业务对象**，错误统一 `{code, message, data:null}`。
+
+### 会话与对话
 
 | 路径 | 方法 | 说明 |
 |------|------|------|
 | `/sessions` | CRUD | 会话管理 |
-| `/chat` | POST (SSE) | 流式 ReAct 对话 |
-| `/knowledge_bases` | CRUD | 知识库管理（每库独立 Milvus Collection） |
-| `/kb_files` | POST / GET | 文件上传 + 入库状态查询 |
+| `/sessions/{id}/messages` | GET | 历史消息（游标翻页） |
+| `/sessions/{id}/chat` | POST (SSE) | 流式 ReAct 对话 |
+| `/sessions/{id}/summarize` | POST | 触发异步摘要 |
 
-### V2（新，推荐）`/api/v2`
+### 知识库与文件
 
 | 路径 | 方法 | 说明 |
 |------|------|------|
-| `/query` | POST | **统一查询**（完整 RAG + 生成链路，推荐使用） |
+| `/knowledge-bases` | CRUD | 知识库管理（每库独立 Milvus Collection） |
+| `/knowledge-bases/{kb_id}/files` | POST / GET | 文件上传 + 列表 |
+| `/knowledge-bases/{kb_id}/files/{id}` | GET / DELETE | 文件详情/删除 |
+| `/knowledge-bases/{kb_id}/files/{id}/reindex` | POST | 重建入库 |
+
+### 检索增强与可观测性
+
+| 路径 | 方法 | 说明 |
+|------|------|------|
+| `/query` | POST | **统一查询**（完整 RAG + 生成链路，传 session_id 持久化会话历史） |
 | `/retrieve` | POST | 仅检索（不调用 LLM） |
 | `/generate` | POST | 仅 LLM 生成 |
 | `/rerank` | POST | 仅精排 |
 | `/traces` | GET | Trace 查询 |
 | `/analytics` | GET | 聚合统计 |
-| `/evaluate` | POST | 触发 RAGAS 评估任务 |
-| `/evaluations` | GET | 评估结果查询 |
+| `/knowledge-bases/{kb_id}/evaluate` | POST | 触发 RAGAS 评估任务 |
+| `/knowledge-bases/{kb_id}/evaluations` | GET | 评估结果查询 |
 
 ### 系统
 
@@ -255,7 +266,6 @@ pytest -k "kb_service" -q              # 按关键字
 
 ```bash
 uv run python scripts/v2_smoke.py        # V2 端到端冒烟
-uv run python scripts/v1_5_smoke.py      # V1.5 端到端
 uv run python scripts/rag_ingest.py      # 手动入库
 uv run python scripts/eval_compare.py    # 评估对比
 ```

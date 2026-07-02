@@ -656,7 +656,7 @@ class TestSchemas:
         assert opts.enable_graph_rag is None
 
     def test_kb_update_accepts_retrieval_config(self):
-        from app.schemas.knowledge_base import KnowledgeBaseUpdateRequest
+        from app.schemas.v2.knowledge_base import KnowledgeBaseUpdateRequest
 
         req = KnowledgeBaseUpdateRequest(
             retrieval_config={"top_k": 10, "enable_graph_rag": False}
@@ -668,14 +668,14 @@ class TestSchemas:
     def test_kb_update_at_least_one_field(self):
         from pydantic import ValidationError
 
-        from app.schemas.knowledge_base import KnowledgeBaseUpdateRequest
+        from app.schemas.v2.knowledge_base import KnowledgeBaseUpdateRequest
 
         with pytest.raises(ValidationError):
             KnowledgeBaseUpdateRequest()
 
     def test_kb_update_retrieval_config_alone_ok(self):
         """只传 retrieval_config 也满足 at_least_one。"""
-        from app.schemas.knowledge_base import KnowledgeBaseUpdateRequest
+        from app.schemas.v2.knowledge_base import KnowledgeBaseUpdateRequest
 
         req = KnowledgeBaseUpdateRequest(retrieval_config={})
         assert req.retrieval_config == {}
@@ -685,7 +685,7 @@ class TestSchemas:
         import datetime
         import uuid as _uuid
 
-        from app.schemas.knowledge_base import KnowledgeBaseDetail
+        from app.schemas.v2.knowledge_base import KnowledgeBaseDetail
 
         fake_kb = SimpleNamespace(
             id=_uuid.uuid4(),

@@ -407,8 +407,8 @@ class TestAnalyticsEndpoint:
         assert resp.avg_latency_ms is None
 
     @pytest.mark.asyncio
-    async def test_analytics_endpoint_wraps_api_response(self):
-        """HTTP endpoint 返回 ApiResponse 包装，符合 V2 REST 统一响应契约。"""
+    async def test_analytics_endpoint_returns_direct_object(self):
+        """HTTP endpoint 直返 AnalyticsResponse（无 ApiResponse 包装），符合 V2 统一响应契约。"""
         from app.api.v2.endpoints.analytics import v2_analytics
 
         mock_db = MagicMock()
@@ -424,10 +424,10 @@ class TestAnalyticsEndpoint:
             kb_id=None,
             db=mock_db,
         )
-        assert resp.code == 0
-        assert resp.message == "success"
-        assert resp.data is not None
-        assert resp.data.total_queries == 0
+        # 直返业务对象：无 code/message/data 包装
+        assert not hasattr(resp, "code")
+        assert not hasattr(resp, "data")
+        assert resp.total_queries == 0
 
     def test_analytics_router_registered(self):
         """验证 /analytics 路由已注册。"""
