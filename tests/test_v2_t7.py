@@ -831,7 +831,7 @@ class TestMainEndToEnd:
 
 class TestSchemas:
     def test_file_list_item_summary_brief(self):
-        from app.schemas.kb_file import FileListItem
+        from app.schemas.v2.kb_file import FileListItem
 
         # 模拟一个 ORM 对象
         fake_orm = SimpleNamespace(
@@ -850,7 +850,7 @@ class TestSchemas:
         assert item.summary_brief == "这是文档摘要"
 
     def test_file_detail_doc_metadata(self):
-        from app.schemas.kb_file import FileDetail
+        from app.schemas.v2.kb_file import FileDetail
 
         fake_orm = SimpleNamespace(
             id=uuid.uuid4(),
@@ -880,7 +880,7 @@ class TestSchemas:
 
     def test_file_list_item_summary_brief_optional(self):
         """summary_brief=None 也能正常构造（向后兼容老数据）。"""
-        from app.schemas.kb_file import FileListItem
+        from app.schemas.v2.kb_file import FileListItem
 
         fake_orm = SimpleNamespace(
             id=uuid.uuid4(),

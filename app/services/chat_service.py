@@ -29,7 +29,7 @@ from app.agent.runner import (
 from app.core.config import get_settings
 from app.models.message import ChatMessage
 from app.models.session import ChatSession
-from app.schemas.chat import (
+from app.schemas.v2.chat import (
     DoneEvent,
     SSEEvent,
     TextEvent,

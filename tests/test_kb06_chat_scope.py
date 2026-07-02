@@ -48,21 +48,21 @@ def test_kb_ids_empty_list_distinguished_from_none():
 
 
 def test_chat_request_kb_ids_optional():
-    from app.schemas.chat import ChatRequest
+    from app.schemas.v2.chat import ChatRequest
 
     r = ChatRequest(session_id=uuid.uuid4(), content="hi")
     assert r.kb_ids is None
 
 
 def test_chat_request_kb_ids_accepts_empty_list():
-    from app.schemas.chat import ChatRequest
+    from app.schemas.v2.chat import ChatRequest
 
     r = ChatRequest(session_id=uuid.uuid4(), content="hi", kb_ids=[])
     assert r.kb_ids == []
 
 
 def test_chat_request_kb_ids_accepts_uuid_list():
-    from app.schemas.chat import ChatRequest
+    from app.schemas.v2.chat import ChatRequest
 
     ids = [uuid.uuid4() for _ in range(3)]
     r = ChatRequest(session_id=uuid.uuid4(), content="hi", kb_ids=ids)
@@ -74,7 +74,7 @@ def test_chat_request_kb_ids_rejects_invalid_uuid():
     """非 UUID 字符串 → Pydantic 校验失败。"""
     from pydantic import ValidationError
 
-    from app.schemas.chat import ChatRequest
+    from app.schemas.v2.chat import ChatRequest
 
     with pytest.raises(ValidationError):
         ChatRequest(

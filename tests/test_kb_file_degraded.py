@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from app.api.v1.endpoints.kb_files import _to_file_detail, _to_file_list_item
+from app.api.v2.endpoints.kb_files import _to_file_detail, _to_file_list_item
 from app.services.kb_file_service import compute_file_degraded
 
 
