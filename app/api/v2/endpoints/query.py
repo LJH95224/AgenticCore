@@ -48,6 +48,7 @@ from app.schemas.v2.query import (
     QueryRequest,
     QueryResponse,
 )
+from app.services import chat_service, session_service
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,11 @@ async def v2_query(
     # 三层合并配置（API > KB > settings）；query_rewrite 非法值在此抛 BusinessError(40011)
     resolved = resolve_options(options=body.options, kb=kb_obj, settings=settings)
 
+    # ── Step 0b: 校验会话存在（session_id 非空时）──
+    # 不存在 → 404，在写任何消息之前抛出，无副作用
+    if body.session_id is not None:
+        await session_service.get_session_or_raise(db, body.session_id)
+
     # KB-06 contextvar：让下游 hybrid_search / kg.tool 等通过 contextvar 拿到 kb_ids
     kb_ids_token = set_current_kb_ids(body.kb_ids)
     try:
@@ -95,6 +101,19 @@ async def v2_query(
             body.kb_ids,
             body.query[:60],
         )
+        # 超时兜底：若带 session_id，写一条 assistant 超时文案，保证历史完整
+        # （user 消息可能已在 _v2_query_inner 写入，assistant 补超时兜底）
+        if body.session_id is not None:
+            try:
+                timeout_answer = (
+                    f"抱歉，查询处理超时（{settings.query_total_timeout_s:.0f}s），"
+                    "请稍后重试或简化查询。"
+                )
+                await chat_service.append_session_message(
+                    db, body.session_id, role="assistant", content=timeout_answer
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("超时分支写 assistant 消息失败: %s", e)
         return QueryResponse(
             answer=f"抱歉，查询处理超时（{settings.query_total_timeout_s:.0f}s），请稍后重试或简化查询。",
             source_citations=[],
@@ -118,6 +137,15 @@ async def _v2_query_inner(
     start_time: float,
 ) -> QueryResponse:
     """v2_query 的主体逻辑；contextvar 在外层 try/finally 包好。"""
+    # ── 会话历史加载 + 写本轮 user 消息（session_id 非空时）──
+    # 历史在写本轮 user 之前加载，避免本轮 user 自己被算进上下文窗口
+    history_msgs: list[dict] = []
+    if body.session_id is not None:
+        history_msgs = await chat_service.load_history_for_session(db, body.session_id)
+        await chat_service.append_session_message(
+            db, body.session_id, role="user", content=body.query
+        )
+
     # ── Trace 上下文 ──
     async with Tracer(
         session_id=body.session_id,
@@ -220,6 +248,21 @@ async def _v2_query_inner(
             except Exception as e:  # noqa: BLE001
                 logger.warning("Analytics 快照写入失败: %s", e)
 
+            # 检索空兜底也写 assistant（与返回 answer 一致），保证历史完整
+            if body.session_id is not None:
+                try:
+                    await chat_service.append_session_message(
+                        db,
+                        body.session_id,
+                        role="assistant",
+                        content="抱歉，未检索到相关内容。请尝试更换关键词或放宽搜索范围。",
+                    )
+                    await chat_service.maybe_trigger_session_title_task(
+                        db, body.session_id
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("V2 query（检索空）写 assistant 消息失败: %s", e)
+
             return QueryResponse(
                 answer="抱歉，未检索到相关内容。请尝试更换关键词或放宽搜索范围。",
                 source_citations=[],
@@ -245,6 +288,7 @@ async def _v2_query_inner(
                 context=context,
                 session_id=body.session_id,
                 db=db,
+                history=history_msgs,
             )
             gen_step.step_output = {"answer_len": len(answer)}
 
@@ -277,6 +321,19 @@ async def _v2_query_inner(
             top_k=resolved.top_k,
             hallucination_penalty=faith_result.hallucination_penalty,
         )
+
+        # ── 写 assistant 消息 + 触发标题（session_id 非空时）──
+        # 此时 answer 已最终确定（含 faithfulness 追加的 warning），与返回给前端的答案一致
+        if body.session_id is not None:
+            try:
+                await chat_service.append_session_message(
+                    db, body.session_id, role="assistant", content=answer
+                )
+                await chat_service.maybe_trigger_session_title_task(
+                    db, body.session_id
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("V2 query 写 assistant 消息失败（已忽略）: %s", e)
 
         # 写聚合统计快照（OBS-03）
         try:
@@ -457,11 +514,14 @@ async def generate_answer(
     context: str,
     session_id: uuid.UUID | None,
     db: AsyncSession,
+    history: list[dict] | None = None,
 ) -> str:
     """调用 LLM 生成答案（query 主链路 + 评估管道共用）。
 
     使用 LiteLLM acompletion，注入 citation 规则的 system prompt。
     超时保护：litellm_timeout + asyncio.wait_for 双重兜底。
+    history：会话历史窗口（OpenAI dict 格式），插入 system 与当前 query 之间；
+    load_history_for_session 返回的 history 含 system，这里跳过避免重复 system prompt。
     """
     import litellm
 
@@ -473,10 +533,14 @@ async def generate_answer(
         f"检索结果：\n{context}"
     )
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": query},
-    ]
+    messages: list[dict] = [{"role": "system", "content": system_prompt}]
+    # 历史窗口：跳过历史中的 system（避免重复 system prompt），仅取 user/assistant/tool
+    if history:
+        for m in history:
+            if m.get("role") == "system":
+                continue
+            messages.append({"role": m["role"], "content": m.get("content") or ""})
+    messages.append({"role": "user", "content": query})
 
     # LLM 调用硬超时：取 litellm_timeout 的 2 倍作为 wait_for 兜底
     # （litellm 内部超时触发后会重试 num_retries 次；wait_for 防极端情况）
