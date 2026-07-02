@@ -190,7 +190,7 @@
 
 #### DELETE `/api/v2/sessions/{session_id}`
 
-物理删除会话及其全部消息。**Milvus / Neo4j 数据不受影响**。返回 `null`，`message = "会话已删除"`。
+物理删除会话及其全部消息（ORM `cascade="all, delete-orphan"` 级联）。**Milvus / Neo4j 数据不受影响**。响应体为 `null`。不存在返回 `404` + `code=40400`。
 
 #### GET `/api/v2/sessions/{session_id}/messages`
 
@@ -241,16 +241,21 @@ Celery 不可达 → `503` + `code=50300`。
 
 **SSE 流式对话**，基于 LangGraph ReAct（`call_model → tools → call_model` 循环），实时下行文本与工具调用控制流。
 
-**请求体**：
+**请求体**（`ChatRequest`，[app/schemas/v2/chat.py](../app/schemas/v2/chat.py)）：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `session_id` | UUID | ✅ | 会话 ID；**必须与路径 `session_id` 一致**，否则 `400/40001` |
+| `content` | string | ✅ | 用户输入（≥1 字符） |
+| `kb_ids` | UUID[]\|null | — | 不传走默认行为；空数组 `[]` 表示「禁用 KB 检索」 |
 
 ```json
 {
+  "session_id": "5d2d9b7e-...",
   "content": "北京最近天气怎么样？",
-  "kb_ids": ["b08b1c..."]   // 可选；不传走默认行为；空数组表示「禁用 KB 检索」
+  "kb_ids": ["b08b1c..."]
 }
 ```
-
-> `session_id` 同时出现在路径和请求体中时，二者必须一致。
 
 **响应**：`Content-Type: text/event-stream`，事件结构如下：
 
@@ -282,20 +287,34 @@ data: {"event":"message","type":"done"}
 
 **错误**：会话不存在 → `404` + `{"code": 40400, ...}`（在 SSE 握手前以 JSON 形式返回）。
 
-> **前端解析**（JavaScript）：
+> **前端解析**（JavaScript，POST + SSE 用 `fetch` 流式读取）：
 
 ```js
-const src = new EventSource(`/api/v2/sessions/{session_id}/chat?...`);
-src.addEventListener("message", e => {
-  const p = JSON.parse(e.data);
-  if (p.type === "text") appendToken(p.content);
-  if (p.type === "done") src.close();
+const resp = await fetch(`/api/v2/sessions/${sid}/chat`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ session_id: sid, content: "北京天气", kb_ids: [kbId] }),
 });
-src.addEventListener("control", e => {
-  const p = JSON.parse(e.data);
-  if (p.type === "tool_start") showLoading(p.tool);
-  if (p.type === "tool_end") hideLoading(p.tool);
-});
+const reader = resp.body.getReader();
+const decoder = new TextDecoder();
+let buf = "";
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  // 按 SSE 双换行分割事件
+  const parts = buf.split("\n\n");
+  buf = parts.pop();
+  for (const part of parts) {
+    const dataLine = part.split("\n").find(l => l.startsWith("data:"));
+    if (!dataLine) continue;
+    const p = JSON.parse(dataLine.slice(5));
+    if (p.type === "text") appendToken(p.content);
+    if (p.type === "done") return;
+    if (p.type === "tool_start") showLoading(p.tool);
+    if (p.type === "tool_end") hideLoading(p.tool);
+  }
+}
 ```
 
 ---
@@ -809,10 +828,10 @@ curl -s -X POST 127.0.0.1:8000/api/v2/query \
 curl -s -X POST 127.0.0.1:8000/api/v2/sessions -d '{}' \
      -H 'Content-Type: application/json'
 
-# 2) 起 SSE
+# 2) 起 SSE（body.session_id 必须与路径一致）
 curl -N -X POST 127.0.0.1:8000/api/v2/sessions/<sid>/chat \
      -H 'Content-Type: application/json' \
-     -d '{"content":"北京天气","kb_ids":["<kb_id>"]}'
+     -d '{"session_id":"<sid>","content":"北京天气","kb_ids":["<kb_id>"]}'
 ```
 
 ### 3. 查 trace + 看聚合指标
