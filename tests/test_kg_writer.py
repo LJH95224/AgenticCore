@@ -80,3 +80,18 @@ def test_no_string_interpolation_in_cypher():
         # 找形如 {abc} （Python 占位）但排除 {key: ...} （Cypher map）
         py_format = re.findall(r"\{[a-zA-Z_]\w*\}", cypher)
         assert not py_format, f"Cypher 中疑似 Python 占位残留: {py_format}\n{cypher}"
+
+
+def test_upsert_entity_cypher_uses_kb_ids_array():
+    """R-15: Entity 节点 kb_id 必须改为 kb_ids 数组，ON CREATE 初始化、ON MATCH 追加。"""
+    from app.kg.writer import UPSERT_ENTITY_CYPHER
+
+    # ON CREATE 初始化为数组
+    assert "ON CREATE SET e.document_ids = [$document_id]" in UPSERT_ENTITY_CYPHER
+    assert "e.kb_ids = [$kb_id]" in UPSERT_ENTITY_CYPHER
+    # ON MATCH 追加不存在的值（与 document_ids 同款 CASE 模式）
+    assert "e.kb_ids =" in UPSERT_ENTITY_CYPHER
+    assert "WHEN $kb_id IN coalesce(e.kb_ids, [])" in UPSERT_ENTITY_CYPHER
+    assert "ELSE coalesce(e.kb_ids, []) + $kb_id" in UPSERT_ENTITY_CYPHER
+    # 不应再出现单值 kb_id 赋值
+    assert "e.kb_id = " not in UPSERT_ENTITY_CYPHER

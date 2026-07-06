@@ -39,12 +39,19 @@ RETURN d.document_id AS document_id
 
 UPSERT_ENTITY_CYPHER = """
 MERGE (e:Entity {name: $name, type: $type})
-ON CREATE SET e.document_ids = [$document_id]
+ON CREATE SET e.document_ids = [$document_id],
+              e.kb_ids = [$kb_id]
 ON MATCH SET e.document_ids =
     CASE
         WHEN $document_id IN coalesce(e.document_ids, [])
         THEN e.document_ids
         ELSE coalesce(e.document_ids, []) + $document_id
+    END,
+    e.kb_ids =
+    CASE
+        WHEN $kb_id IN coalesce(e.kb_ids, [])
+        THEN e.kb_ids
+        ELSE coalesce(e.kb_ids, []) + $kb_id
     END
 RETURN e.name AS name, e.type AS type
 """.strip()
@@ -127,12 +134,14 @@ async def _upsert_entity_tx(
     name: str,
     entity_type: str,
     document_id: str,
+    kb_id: str,
 ) -> tuple[str, str]:
     result = await tx.run(
         UPSERT_ENTITY_CYPHER,
         name=name,
         type=entity_type,
         document_id=document_id,
+        kb_id=kb_id,
     )
     record = await result.single()
     return record["name"], record["type"]
@@ -143,16 +152,18 @@ async def upsert_entity(
     name: str,
     entity_type: str,
     document_id: str,
+    kb_id: str,
 ) -> tuple[str, str]:
     """MERGE Entity 节点（按 name + type 复合键幂等）。
 
     同 document_id 多次出现同实体不会建多个节点；不同 document_id 出现同实体
-    会扩充 e.document_ids 数组（去重）。
+    会扩充 e.document_ids 数组（去重）；不同 kb_id 出现同实体
+    会扩充 e.kb_ids 数组（去重）。
     """
     settings = get_settings()
     async with driver.session(database=settings.neo4j_database) as sess:
         return await sess.execute_write(
-            _upsert_entity_tx, name, entity_type, document_id
+            _upsert_entity_tx, name, entity_type, document_id, kb_id
         )
 
 

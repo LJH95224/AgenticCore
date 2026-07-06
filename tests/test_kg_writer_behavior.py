@@ -167,6 +167,7 @@ class TestUpsertEntity:
             name="西北太平洋",
             entity_type="LOCATION",
             document_id="doc-1",
+            kb_id="kb-1",
         )
 
         assert result == ("西北太平洋", "LOCATION")
@@ -177,6 +178,7 @@ class TestUpsertEntity:
             "name": "西北太平洋",
             "type": "LOCATION",
             "document_id": "doc-1",
+            "kb_id": "kb-1",
         }
 
     @pytest.mark.asyncio
@@ -192,8 +194,8 @@ class TestUpsertEntity:
             single_record={"name": "苹果", "type": "ORG"}
         )
 
-        await upsert_entity(driver, name="苹果", entity_type="ORG", document_id="d1")
-        await upsert_entity(driver, name="苹果", entity_type="OTHER", document_id="d1")
+        await upsert_entity(driver, name="苹果", entity_type="ORG", document_id="d1", kb_id="kb-1")
+        await upsert_entity(driver, name="苹果", entity_type="OTHER", document_id="d1", kb_id="kb-1")
 
         assert len(driver.run_calls) == 2
         # 两次 Cypher 文本完全相同（参数化），但 type 不同
