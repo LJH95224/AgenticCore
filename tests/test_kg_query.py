@@ -78,6 +78,14 @@ class TestBuildCypher:
         assert "hops" in cypher
         assert "LIMIT 20" in cypher
 
+    def test_kb_ids_filter_uses_any_on_array(self):
+        """R-15: kb_ids 过滤必须用 ANY(x IN start.kb_ids ...) 而非 start.kb_id IN。"""
+        cypher = build_cypher(
+            entity_type=None, relation_types=None, max_hops=1, kb_ids=["kb-a"]
+        )
+        assert "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)" in cypher
+        assert "start.kb_id IN $kb_ids" not in cypher
+
 
 # ──────────────────── format_paths ────────────────────
 

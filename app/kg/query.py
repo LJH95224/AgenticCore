@@ -55,8 +55,10 @@ def build_cypher(
     if relation_types:
         where_clauses.append("ALL(rel IN r WHERE type(rel) IN $rel_types)")
     if kb_ids:
-        # 起点实体必须属于指定的 KB
-        where_clauses.append("start.kb_id IN $kb_ids")
+        # R-15: 起点实体必须属于指定的 KB（kb_ids 是数组，用 ANY 判断）
+        where_clauses.append(
+            "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)"
+        )
 
     where_block = ""
     if where_clauses:
