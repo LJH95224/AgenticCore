@@ -532,3 +532,16 @@ def test_task_eager_unretryable_failure_marks_failed(monkeypatch, patched_resour
         assert "ValueError" in out["error"]
     finally:
         celery_app.conf.task_always_eager = False
+
+
+def test_bulk_upsert_entity_cypher_uses_kb_ids_array():
+    """R-15: 批量 Entity upsert 的内联 Cypher 必须用 kb_ids 数组。"""
+    import inspect
+    from app.tasks import ingest_task
+
+    src = inspect.getsource(ingest_task)
+    assert "e.kb_ids = [row.kb_id]" in src
+    assert "WHEN row.kb_id IN coalesce(e.kb_ids, [])" in src
+    assert "ELSE coalesce(e.kb_ids, []) + row.kb_id" in src
+    assert "e.kb_id = row.kb_id" not in src
+    assert "e.kb_id = coalesce(e.kb_id, row.kb_id)" not in src

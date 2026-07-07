@@ -796,14 +796,19 @@ async def _step_neo4j_write(
     UNWIND $rows AS row
     MERGE (e:Entity {name: row.name, type: row.type})
     ON CREATE SET e.document_ids = [row.document_id],
-                  e.kb_id = row.kb_id
+                  e.kb_ids = [row.kb_id]
     ON MATCH SET e.document_ids =
         CASE
             WHEN row.document_id IN coalesce(e.document_ids, [])
             THEN e.document_ids
             ELSE coalesce(e.document_ids, []) + row.document_id
         END,
-        e.kb_id = coalesce(e.kb_id, row.kb_id)
+        e.kb_ids =
+        CASE
+            WHEN row.kb_id IN coalesce(e.kb_ids, [])
+            THEN e.kb_ids
+            ELSE coalesce(e.kb_ids, []) + row.kb_id
+        END
     RETURN count(e) AS n
     """.strip()
 
