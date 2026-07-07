@@ -38,6 +38,8 @@ from app.models.knowledge_base import KB_STATUS_PENDING_CLEANUP, KnowledgeBase
 from app.tasks._resources import task_resources
 from app.tasks.celery_app import celery_app
 from app.rag.milvus_client import drop_kb_collection
+from app.kg.cleanup import remove_kb_from_graph
+from app.kg.neo4j_client import get_neo4j_driver
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +72,7 @@ async def _reap_one_kb(kb_id: uuid.UUID, retry_count: int) -> bool:
     """重试单个 KB 的外存清理。
 
     1. Milvus drop_collection（幂等；collection 不存在 = 已清干净）
-    2. Neo4j DETACH DELETE 所有 (n {kb_id})（同款幂等）
+    2. Neo4j 调用 remove_kb_from_graph 清理该 KB 子图（摘除 kb_ids + 删孤立，同款幂等）
     3. 都成功 → PG 真删；任一失败 → retry_count + 1
 
     Returns:
@@ -128,23 +130,17 @@ async def _reap_one_kb(kb_id: uuid.UUID, retry_count: int) -> bool:
 
 
 async def _try_cleanup_kb_neo4j(kb_id: uuid.UUID) -> bool:
-    """清理 KB 在 Neo4j 的子图，幂等。"""
+    """清理 KB 在 Neo4j 的子图，幂等。R-15: 改调 remove_kb_from_graph（摘除 kb_ids + 删孤立）。"""
     try:
         from app.core.config import get_settings
-        from app.kg.neo4j_client import get_neo4j_driver
-    except ImportError:
-        return True
 
-    try:
         driver = get_neo4j_driver()
-    except RuntimeError:
-        return True
-
-    settings = get_settings()
-    cypher = "MATCH (n {kb_id: $kb_id}) DETACH DELETE n"
-    try:
-        async with driver.session(database=settings.neo4j_database) as sess:
-            await sess.run(cypher, kb_id=str(kb_id))
+        settings = get_settings()
+        await remove_kb_from_graph(
+            driver=driver,
+            kb_id=str(kb_id),
+            database=settings.neo4j_database,
+        )
         return True
     except Exception as e:  # noqa: BLE001
         logger.warning(

@@ -513,3 +513,32 @@ def test_config_cleanup_reaper_fields_exist():
     assert hasattr(s, "cleanup_reaper_enable")
     assert s.cleanup_reaper_interval_s > 0
     assert s.cleanup_reaper_max_retry > 0
+
+@pytest.mark.asyncio
+async def test_try_cleanup_kb_neo4j_uses_remove_kb_from_graph(monkeypatch):
+    """R-15: KB 级清理必须调用 remove_kb_from_graph，而非旧的内联 DETACH DELETE。"""
+    from app.tasks import cleanup_reaper_task
+
+    called = {}
+
+    async def _fake_remove_kb(*, driver, kb_id, database):
+        called["kb_id"] = kb_id
+        called["database"] = database
+
+    monkeypatch.setattr(
+        "app.tasks.cleanup_reaper_task.remove_kb_from_graph", _fake_remove_kb
+    )
+    monkeypatch.setattr(
+        "app.tasks.cleanup_reaper_task.get_neo4j_driver", lambda: object()
+    )
+    monkeypatch.setattr(
+        "app.tasks.cleanup_reaper_task.get_settings",
+        lambda: type("S", (), {"neo4j_database": "neo4j"})(),
+    )
+
+    await cleanup_reaper_task._try_cleanup_kb_neo4j(
+        uuid.UUID("00000000-0000-0000-0000-000000000001")
+    )
+
+    assert called["kb_id"] == "00000000-0000-0000-0000-000000000001"
+    assert called["database"] == "neo4j"
