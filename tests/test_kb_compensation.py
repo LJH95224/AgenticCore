@@ -19,6 +19,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from tests.conftest import HAS_DB
 
 from app.models.kb_file import (
     FILE_STATUS_DELETING,
@@ -542,3 +543,74 @@ async def test_try_cleanup_kb_neo4j_uses_remove_kb_from_graph(monkeypatch):
 
     assert called["kb_id"] == "00000000-0000-0000-0000-000000000001"
     assert called["database"] == "neo4j"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_DB, reason="需要测试库")
+async def test_cross_kb_shared_entity_survives_kb_deletion(client):
+    """R-15 端到端：KB_A 和 KB_B 共享同一实体，删 KB_A 后共享实体仍存在且 KB_B 可锚定。"""
+    from app.kg.neo4j_client import get_neo4j_driver
+    from app.core.config import get_settings
+
+    driver = get_neo4j_driver()
+    settings = get_settings()
+    kb_a = "00000000-0000-0000-0000-00000000000a"
+    kb_b = "00000000-0000-0000-0000-00000000000b"
+    doc_a = "doc-a"
+    doc_b = "doc-b"
+
+    async with driver.session(database=settings.neo4j_database) as sess:
+        await sess.run(
+            "MERGE (d:Document {document_id: $did}) SET d.kb_id = $kid, d.title = $t",
+            did=doc_a, kid=kb_a, t="doc-a",
+        )
+        await sess.run(
+            "MERGE (d:Document {document_id: $did}) SET d.kb_id = $kid, d.title = $t",
+            did=doc_b, kid=kb_b, t="doc-b",
+        )
+        await sess.run(
+            """
+            MERGE (e:Entity {name: $name, type: $type})
+            ON CREATE SET e.document_ids = [$did], e.kb_ids = [$kid]
+            ON MATCH SET e.document_ids = coalesce(e.document_ids, []) + $did,
+                        e.kb_ids = CASE WHEN $kid IN coalesce(e.kb_ids,[]) THEN e.kb_ids ELSE coalesce(e.kb_ids,[])+$kid END
+            """,
+            name="共享实体", type="OTHER", did=doc_a, kid=kb_a,
+        )
+        await sess.run(
+            """
+            MERGE (e:Entity {name: $name, type: $type})
+            ON CREATE SET e.document_ids = [$did], e.kb_ids = [$kid]
+            ON MATCH SET e.document_ids = CASE WHEN $did IN coalesce(e.document_ids,[]) THEN e.document_ids ELSE coalesce(e.document_ids,[])+$did END,
+                        e.kb_ids = CASE WHEN $kid IN coalesce(e.kb_ids,[]) THEN e.kb_ids ELSE coalesce(e.kb_ids,[])+$kid END
+            MERGE (e)-[:MENTIONED_IN {chunk_id: 0}]->(d:Document {document_id: $did})
+            """,
+            name="共享实体", type="OTHER", did=doc_b, kid=kb_b,
+        )
+
+    from app.kg.cleanup import remove_kb_from_graph
+    await remove_kb_from_graph(driver=driver, kb_id=kb_a, database=settings.neo4j_database)
+
+    async with driver.session(database=settings.neo4j_database) as sess:
+        result = await sess.run(
+            "MATCH (e:Entity {name: '共享实体'}) RETURN e.kb_ids AS kb_ids"
+        )
+        record = await result.single()
+        assert record is not None, "共享实体不应被删除"
+        assert kb_a not in record["kb_ids"], "KB_A 应已从 kb_ids 摘除"
+        assert kb_b in record["kb_ids"], "KB_B 应仍在 kb_ids 中"
+
+    from app.kg.query import execute_graph_query
+    records = await execute_graph_query(
+        driver=driver,
+        entity_name="共享实体",
+        entity_type="OTHER",
+        relation_types=None,
+        max_hops=1,
+        kb_ids=[kb_b],
+    )
+    assert len(records) > 0, "KB_B 查询应能锚定到共享实体（R-15 查询路径）"
+
+    async with driver.session(database=settings.neo4j_database) as sess:
+        await sess.run("MATCH (e:Entity {name: '共享实体'}) DETACH DELETE e")
+        await sess.run("MATCH (d:Document) WHERE d.document_id IN [$a,$b] DETACH DELETE d", a=doc_a, b=doc_b)
