@@ -363,3 +363,30 @@ def test_search_single_collection_passes_timeout_to_pymilvus(monkeypatch):
         timeout_s=5.0,
     )
     assert captured["search_kwargs"].get("timeout") == 5.0
+
+@pytest.mark.asyncio
+async def test_hybrid_search_passes_milvus_timeout_through_to_thread(monkeypatch):
+    """R-32: hybrid_search 主函数把 milvus_search_timeout_s 透传到 _search_single_collection。"""
+    from app.rag import hybrid_retriever
+
+    captured = {}
+
+    async def _fake_to_thread(func, **kwargs):
+        captured["timeout_s"] = kwargs.get("timeout_s")
+        return []
+
+    monkeypatch.setattr(hybrid_retriever.asyncio, "to_thread", _fake_to_thread)
+
+    # mock embedding，避免真调 LLM
+    async def _fake_embed(texts):
+        return [[0.1] * 4 for _ in texts]
+
+    monkeypatch.setattr(hybrid_retriever, "aembed_texts", _fake_embed)
+
+    # mock milvus client：has_collection 返 True，让 to_thread 被调
+    fake_client = type("C", (), {"has_collection": lambda self, c: True})()
+    monkeypatch.setattr(hybrid_retriever, "get_milvus_client", lambda: fake_client)
+
+    await hybrid_retriever.hybrid_search(query="台风", top_k=5, reranker_enable=False)
+
+    assert captured.get("timeout_s") == 5.0
