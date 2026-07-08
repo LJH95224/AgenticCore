@@ -193,6 +193,7 @@ async def hybrid_search(
                 output_fields=output_fields,
                 bm25_enable=settings.bm25_enable,
                 rrf_k=settings.rrf_k,
+                timeout_s=settings.milvus_search_timeout_s,
             )
             all_results.extend(results)
         except Exception as e:  # noqa: BLE001
@@ -211,6 +212,7 @@ async def hybrid_search(
                     top_k=top_k,
                     filter_expr=filter_expr,
                     output_fields=output_fields,
+                    timeout_s=settings.milvus_search_timeout_s,
                 )
                 all_results.extend(results)
             except Exception as inner_e:  # noqa: BLE001
@@ -301,6 +303,7 @@ def _search_single_collection(
     output_fields: list[str],
     bm25_enable: bool,
     rrf_k: int,
+    timeout_s: float,
 ) -> list[HybridSearchResult]:
     """在单个 Collection 上执行混合检索。"""
     from pymilvus import AnnSearchRequest, RRFRanker
@@ -333,6 +336,7 @@ def _search_single_collection(
             ranker=RRFRanker(k=rrf_k),
             limit=top_k,
             output_fields=output_fields,
+            timeout=timeout_s,
         )
     else:
         # ── BM25 禁用时退化为纯向量检索 ──
@@ -345,6 +349,7 @@ def _search_single_collection(
             limit=top_k,
             expr=filter_expr,
             output_fields=output_fields,
+            timeout=timeout_s,
         )
 
     score_kind = "rrf" if bm25_enable else "vector"
@@ -359,6 +364,7 @@ def _fallback_dense_search(
     top_k: int,
     filter_expr: str,
     output_fields: list[str],
+    timeout_s: float,
 ) -> list[HybridSearchResult]:
     """降级为纯稠密向量检索（hybrid_search 失败时调用）。"""
     raw_results = client.search(
@@ -369,6 +375,7 @@ def _fallback_dense_search(
         limit=top_k,
         expr=filter_expr,
         output_fields=output_fields,
+        timeout=timeout_s,
     )
     return _parse_search_results(raw_results, collection, score_kind="vector")
 

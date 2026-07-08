@@ -311,3 +311,55 @@ def test_tool_registered_in_tool_map():
     tool_map = get_tool_map()
     assert "search_knowledge_base" in tool_map
     assert tool_map["search_knowledge_base"] is search_knowledge_base
+
+# ──────────────────── R-32: PyMilvus gRPC deadline 透传 ────────────────────
+
+
+def test_search_single_collection_passes_timeout_to_pymilvus(monkeypatch):
+    """R-32: _search_single_collection 必须把 timeout 传给 PyMilvus hybrid_search/search。"""
+    from app.rag.hybrid_retriever import _search_single_collection
+
+    captured = {}
+
+    class _FakeClient:
+        def hybrid_search(self, **kwargs):
+            captured["hybrid_search_kwargs"] = kwargs
+            return []
+
+        def search(self, **kwargs):
+            captured["search_kwargs"] = kwargs
+            return []
+
+    # mock pymilvus 的 AnnSearchRequest / RRFRanker（函数内部 from pymilvus import ...）
+    monkeypatch.setattr("pymilvus.AnnSearchRequest", lambda **kw: kw)
+    monkeypatch.setattr("pymilvus.RRFRanker", lambda **kw: kw)
+
+    client = _FakeClient()
+    _search_single_collection(
+        client=client,
+        collection="kb_test",
+        query_text="台风",
+        query_vec=[0.1] * 4,
+        top_k=5,
+        filter_expr="",
+        output_fields=["content"],
+        bm25_enable=True,
+        rrf_k=60,
+        timeout_s=5.0,
+    )
+    assert captured["hybrid_search_kwargs"].get("timeout") == 5.0
+
+    # 纯向量路径
+    _search_single_collection(
+        client=client,
+        collection="kb_test",
+        query_text="台风",
+        query_vec=[0.1] * 4,
+        top_k=5,
+        filter_expr="",
+        output_fields=["content"],
+        bm25_enable=False,
+        rrf_k=60,
+        timeout_s=5.0,
+    )
+    assert captured["search_kwargs"].get("timeout") == 5.0
