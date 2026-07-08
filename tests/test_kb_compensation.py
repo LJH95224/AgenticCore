@@ -583,9 +583,16 @@ async def test_cross_kb_shared_entity_survives_kb_deletion(client):
             ON CREATE SET e.document_ids = [$did], e.kb_ids = [$kid]
             ON MATCH SET e.document_ids = CASE WHEN $did IN coalesce(e.document_ids,[]) THEN e.document_ids ELSE coalesce(e.document_ids,[])+$did END,
                         e.kb_ids = CASE WHEN $kid IN coalesce(e.kb_ids,[]) THEN e.kb_ids ELSE coalesce(e.kb_ids,[])+$kid END
-            MERGE (e)-[:MENTIONED_IN {chunk_id: 0}]->(d:Document {document_id: $did})
             """,
             name="共享实体", type="OTHER", did=doc_b, kid=kb_b,
+        )
+        # 建立 KB_B 文档与共享实体的 MENTIONED_IN 关系（先 MATCH 已有 Document，避免 MERGE 误建 Document 触发唯一约束）
+        await sess.run(
+            """
+            MATCH (e:Entity {name: $name, type: $type}), (d:Document {document_id: $did})
+            MERGE (e)-[:MENTIONED_IN {chunk_id: 0}]->(d)
+            """,
+            name="共享实体", type="OTHER", did=doc_b,
         )
 
     from app.kg.cleanup import remove_kb_from_graph
