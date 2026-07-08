@@ -143,7 +143,6 @@ async def tool_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]
                 f"工具 `{name}` 执行超时（{tool_timeout}s）。"
                 f"可能原因：外部服务慢响应或限流。请简化请求或换一种方式后重试。"
             )
-            logger.warning("工具执行超时: %s timeout=%ss", name, tool_timeout)
             new_messages.append(
                 ToolMessage(content=err_content, tool_call_id=tc_id, name=name, status="error")
             )

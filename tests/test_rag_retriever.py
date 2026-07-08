@@ -387,6 +387,41 @@ async def test_hybrid_search_passes_milvus_timeout_through_to_thread(monkeypatch
     fake_client = type("C", (), {"has_collection": lambda self, c: True})()
     monkeypatch.setattr(hybrid_retriever, "get_milvus_client", lambda: fake_client)
 
+    # 固定 settings，避免受其他用例 mock_settings 的 lru_cache 污染
+    fake_settings = type(
+        "S",
+        (),
+        {
+            "milvus_search_timeout_s": 5.0,
+            "bm25_enable": True,
+            "rrf_k": 60,
+            "milvus_collection": "knowledge_chunks",
+        },
+    )()
+    monkeypatch.setattr(hybrid_retriever, "get_settings", lambda: fake_settings)
+
     await hybrid_retriever.hybrid_search(query="台风", top_k=5, reranker_enable=False)
 
     assert captured.get("timeout_s") == 5.0
+
+def test_fallback_dense_search_passes_timeout_to_pymilvus(monkeypatch):
+    """R-32: _fallback_dense_search 必须把 timeout 传给 PyMilvus search。"""
+    from app.rag.hybrid_retriever import _fallback_dense_search
+
+    captured = {}
+
+    class _FakeClient:
+        def search(self, **kwargs):
+            captured["search_kwargs"] = kwargs
+            return []
+
+    _fallback_dense_search(
+        client=_FakeClient(),
+        collection="kb_test",
+        query_vec=[0.1] * 4,
+        top_k=5,
+        filter_expr="",
+        output_fields=["content"],
+        timeout_s=5.0,
+    )
+    assert captured["search_kwargs"].get("timeout") == 5.0
