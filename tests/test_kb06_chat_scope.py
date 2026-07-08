@@ -325,7 +325,7 @@ def test_build_cypher_with_kb_ids_includes_filter():
     from app.kg.query import build_cypher
 
     c = build_cypher(None, None, 2, kb_ids=["kb_a", "kb_b"])
-    assert "start.kb_id IN $kb_ids" in c
+    assert "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)" in c
     assert "WHERE" in c
 
 
@@ -342,7 +342,7 @@ def test_build_cypher_combines_kb_ids_with_other_filters():
     c = build_cypher("PERSON", ["MENTIONED_IN"], 2, kb_ids=["kb_x"])
     assert "start.type = $entity_type" in c
     assert "ALL(rel IN r" in c
-    assert "start.kb_id IN $kb_ids" in c
+    assert "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)" in c
     # 三个条件用 AND 串联
     assert c.count("AND") == 2
 
