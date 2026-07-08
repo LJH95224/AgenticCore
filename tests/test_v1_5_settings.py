@@ -166,3 +166,18 @@ def test_session_title_and_summary_models_override():
     assert s.session_title_model == "deepseek-v4-flash"
     assert s.session_summary_model == "zhipu/glm-4-flash"
     _cleanup("SESSION_TITLE_MODEL", "SESSION_SUMMARY_MODEL")
+
+# ─────────── 工具执行超时（R-32）───────────
+
+
+def test_tool_timeout_settings_have_defaults():
+    """R-32: tool_timeout_s 与 milvus_search_timeout_s 必须有默认值。"""
+    s = _fresh_settings(MILVUS_SEARCH_TIMEOUT_S=None, TOOL_TIMEOUT_S=None)
+    assert s.milvus_search_timeout_s == 5.0
+    assert isinstance(s.tool_timeout_s, dict)
+    # 内置工具必须有默认超时
+    assert s.tool_timeout_s.get("search_knowledge_base") == 10
+    assert s.tool_timeout_s.get("query_knowledge_graph") == 8
+    # 未知工具的兜底默认
+    assert s.tool_timeout_s.get("__default__") == 15
+    _cleanup("MILVUS_SEARCH_TIMEOUT_S", "TOOL_TIMEOUT_S")

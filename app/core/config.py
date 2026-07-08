@@ -174,6 +174,21 @@ class Settings(BaseSettings):
     # 默认 120s：embedding(30s) + Milvus(5s) + LLM(60s) + 余量(25s)
     query_total_timeout_s: float = Field(default=120.0, alias="QUERY_TOTAL_TIMEOUT_S")
 
+    # --- 工具执行超时（R-32 双层修复） ---
+    # Milvus 检索的 gRPC deadline（秒），传给 PyMilvus search/hybrid_search 的 timeout 参数。
+    # asyncio.wait_for 无法中断同步 gRPC 调用，必须靠 PyMilvus 层 timeout 真正释放连接。
+    milvus_search_timeout_s: float = Field(default=5.0, alias="MILVUS_SEARCH_TIMEOUT_S")
+    # 各工具的应用层超时（秒），按工具名配置；未知工具用 __default__ 兜底
+    tool_timeout_s: dict = Field(
+        default_factory=lambda: {
+            "search_knowledge_base": 10,
+            "query_knowledge_graph": 8,
+            "get_travel_advice": 15,
+            "__default__": 15,
+        },
+        alias="TOOL_TIMEOUT_S",
+    )
+
     # --- RAGAS 评估（EVA-01/02/03） ---
     # 评估时 LLM-as-Judge 用的模型；留空复用 LITELLM_MODEL（与 KG_NER_MODEL 同款解耦）
     eval_llm_model: str | None = Field(default=None, alias="EVAL_LLM_MODEL")
