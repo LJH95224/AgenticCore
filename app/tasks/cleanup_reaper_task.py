@@ -132,8 +132,6 @@ async def _reap_one_kb(kb_id: uuid.UUID, retry_count: int) -> bool:
 async def _try_cleanup_kb_neo4j(kb_id: uuid.UUID) -> bool:
     """清理 KB 在 Neo4j 的子图，幂等。R-15: 改调 remove_kb_from_graph（摘除 kb_ids + 删孤立）。"""
     try:
-        from app.core.config import get_settings
-
         driver = get_neo4j_driver()
         settings = get_settings()
         await remove_kb_from_graph(

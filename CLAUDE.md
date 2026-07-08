@@ -107,8 +107,17 @@ data/                      # 示例 / 评估数据
 - 检索时自动追加 `ARRAY_CONTAINS(allowed_roles, RAG_DEFAULT_ROLE)` 过滤；默认角色 `ALL`，接入用户体系后再替换
 
 ### 4.9 软超时 / 软失败原则
-- Query NER / Graph 锚定 / 答案自检 等"增强"步骤**全部带硬超时**，超时返空 / `skipped`，**不阻断主链路**
+- Query NER / Graph 锚定 / 答案自检 等“增强”步骤**全部带硬超时**，超时返空 / `skipped`，**不阻断主链路**
 - `/v2/query` 整体硬超时 `QUERY_TOTAL_TIMEOUT_S=120s`
+
+### 4.10 Neo4j Entity `kb_ids` 存量迁移（R-15）
+- Entity 节点的 KB 归属已从单值 `kb_id` 改为数组 `kb_ids: string[]`（跨 KB 共享实体）。查询锚定用 `ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)`，**只认 `kb_ids`，不认旧 `kb_id`**。
+- **部署顺序**：上线新代码**之前**必须先在存量 Neo4j 跑一次迁移脚本，否则所有存量实体的锚定查询会静默失效：
+  ```bash
+  uv run python -m scripts.migrate_kb_id_to_kb_ids
+  ```
+- 迁移幂等：仅处理 `e.kb_id IS NOT NULL AND e.kb_ids IS NULL` 的 Entity，已迁移的跳过。迁移后 `kb_id` 属性被移除。
+- Document 节点 `kb_id` 保持单值不变（一个文档只属于一个 KB）。
 
 ---
 
