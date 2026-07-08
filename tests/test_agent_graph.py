@@ -189,3 +189,40 @@ def test_graph_compiles_without_error(monkeypatch):
         assert "tools" in nodes
     finally:
         reset_graph_cache()
+
+# ────────────── R-32：工具超时反思 ──────────────
+
+
+@pytest.mark.asyncio
+async def test_tool_node_returns_error_on_timeout(monkeypatch):
+    """R-32: 工具超时时 tool_node 返回 ToolMessage(status=error)，不卡死。"""
+    import asyncio
+
+    async def _slow_tool(args, config=None):
+        await asyncio.sleep(100)
+        return "不应到达"
+
+    fake_tool = type("FakeTool", (), {"ainvoke": _slow_tool, "name": "slow_tool"})()
+
+    monkeypatch.setattr(
+        "app.agent.nodes.get_tool_map", lambda: {"slow_tool": fake_tool}
+    )
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: type(
+            "S", (), {"tool_timeout_s": {"slow_tool": 0.05, "__default__": 0.05}}
+        )(),
+    )
+
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[{"name": "slow_tool", "args": {}, "id": "tc1"}],
+    )
+
+    with patch("app.agent.nodes.get_stream_writer", return_value=lambda _x: None):
+        result = await tool_node({"messages": [ai_msg]}, config={})
+
+    msg = result["messages"][0]
+    assert isinstance(msg, ToolMessage)
+    assert msg.status == "error"
+    assert "超时" in msg.content or "timeout" in msg.content.lower()

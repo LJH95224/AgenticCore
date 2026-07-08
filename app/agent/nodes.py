@@ -8,6 +8,7 @@
   - should_continue: 根据最新消息决定下一步走向（tool_node 或 END）
 """
 
+import asyncio
 import json
 import logging
 import traceback
@@ -19,6 +20,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END
 
 from app.agent.state import AgentState
+from app.core.async_utils import wait_for_named
 from app.tools import get_tool_map
 
 logger = logging.getLogger(__name__)
@@ -113,8 +115,20 @@ async def tool_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]
             continue
 
         try:
+            # R-32: 应用层超时--让 ReAct 循环不卡死，按 AGT-04 返回超时 ToolMessage
+            from app.core.config import get_settings
+
+            settings = get_settings()
+            tool_timeout = settings.tool_timeout_s.get(
+                name, settings.tool_timeout_s.get("__default__", 15)
+            )
+
             # langchain 工具的标准异步入口
-            result = await tool.ainvoke(args, config=config)
+            result = await wait_for_named(
+                tool.ainvoke(args, config=config),
+                timeout_s=tool_timeout,
+                label=f"tool:{name}",
+            )
             # 工具返回值可能是 dict/list/str；统一序列化便于模型阅读
             content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             new_messages.append(
@@ -122,6 +136,18 @@ async def tool_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]
             )
             logger.info("工具执行成功: %s output_len=%d", name, len(content))
             writer({"kind": "tool_end", "tool": name, "output": _truncate(content)})
+
+        except asyncio.TimeoutError:
+            # 工具超时：按 AGT-04 错误反思，返回 error ToolMessage 让 LLM 自纠正
+            err_content = (
+                f"工具 `{name}` 执行超时（{tool_timeout}s）。"
+                f"可能原因：外部服务慢响应或限流。请简化请求或换一种方式后重试。"
+            )
+            logger.warning("工具执行超时: %s timeout=%ss", name, tool_timeout)
+            new_messages.append(
+                ToolMessage(content=err_content, tool_call_id=tc_id, name=name, status="error")
+            )
+            writer({"kind": "tool_end", "tool": name, "output": err_content, "error": True})
 
         except Exception as e:  # noqa: BLE001
             # AGT-04: 不静默吞异常，把堆栈反馈给模型
