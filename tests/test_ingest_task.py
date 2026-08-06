@@ -24,9 +24,11 @@ from app.ingest.artifacts import (
 )
 from app.ingest.checkpoint import (
     INGEST_STAGE_COMPLETED,
+    INGEST_STAGE_DUAL_LAYER,
     INGEST_STAGE_EMBEDDED,
     INGEST_STAGE_PARSED,
     INGEST_STAGE_SPLIT,
+    INGEST_STAGE_TABLE_DESCRIPTION,
     read_ingest_checkpoint,
     record_ingest_stage,
 )
@@ -533,6 +535,90 @@ async def test_main_reuses_embedding_vectors_when_chunk_snapshot_matches(
     embed_mock.assert_not_awaited()
     assert result["status"] == FILE_STATUS_COMPLETED
     assert mock_resources.milvus.upsert.call_args.kwargs["data"][0]["vector"] == vectors[0]
+
+
+@pytest.mark.asyncio
+async def test_main_reuses_table_and_dual_snapshots_when_chunk_snapshot_matches(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """重试时切片序列一致应跳过表格描述和双层索引计算。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+    blocks = [
+        StructuredBlock(
+            block_id="artifact-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="artifact-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    table_ref = store.write_json(
+        "table_description",
+        {"fine_chunks": serialize_chunks(chunks), "td_chunks": []},
+    )
+    dual_ref = store.write_json(
+        "dual_layer",
+        {
+            "fine_chunks": serialize_chunks(chunks),
+            "td_chunks": [],
+            "coarse_chunks": [],
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_SPLIT, artifact=split_ref)
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_TABLE_DESCRIPTION, artifact=table_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_DUAL_LAYER, artifact=dual_ref)
+    file_record.doc_metadata = metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+    table_mock = AsyncMock()
+    dual_mock = AsyncMock()
+    monkeypatch.setattr(ingest_task, "_step_table_description", table_mock)
+    monkeypatch.setattr(ingest_task, "_step_dual_layer_index", dual_mock)
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    patched_pipeline.assert_not_called()
+    table_mock.assert_not_awaited()
+    dual_mock.assert_not_awaited()
+    assert result["table_description_count"] == 0
+    assert result["coarse_chunk_count"] == 0
 
 
 async def test_record_milvus_commit_updates_file_and_kb_count_in_one_transaction(

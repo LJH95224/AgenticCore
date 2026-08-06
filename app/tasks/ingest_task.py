@@ -976,8 +976,80 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
 
         document_id = str(file_record.id)
 
+        table_payload = (
+            _read_stage_artifact(
+                artifact_store,
+                checkpoint,
+                INGEST_STAGE_TABLE_DESCRIPTION,
+            )
+            if can_resume
+            else None
+        )
+        dual_payload = (
+            _read_stage_artifact(artifact_store, checkpoint, INGEST_STAGE_DUAL_LAYER)
+            if can_resume
+            else None
+        )
+        td_chunks: list[StructuredChunk] | None = None
+        coarse_chunks: list[StructuredChunk] | None = None
+        table_artifact: dict[str, Any] | None = None
+        dual_artifact: dict[str, Any] | None = None
+
+        if isinstance(dual_payload, dict):
+            try:
+                input_fine_chunks = deserialize_chunks(
+                    dual_payload.get("input_fine_chunks", dual_payload.get("fine_chunks"))
+                )
+                restored_fine_chunks = deserialize_chunks(dual_payload.get("fine_chunks"))
+                restored_td_chunks = deserialize_chunks(dual_payload.get("td_chunks"))
+                restored_coarse_chunks = deserialize_chunks(
+                    dual_payload.get("coarse_chunks")
+                )
+                if serialize_chunks(input_fine_chunks) != serialize_chunks(fine_chunks):
+                    raise IngestArtifactError("双层索引输入切片快照不一致")
+                fine_chunks = restored_fine_chunks
+                td_chunks = restored_td_chunks
+                coarse_chunks = restored_coarse_chunks
+                dual_artifact = checkpoint.get("artifacts", {}).get(
+                    INGEST_STAGE_DUAL_LAYER
+                )
+                table_artifact = checkpoint.get("artifacts", {}).get(
+                    INGEST_STAGE_TABLE_DESCRIPTION
+                )
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "双层索引阶段产物不可复用，将回退重算 error_type=%s",
+                    type(exc).__name__,
+                )
+
+        if td_chunks is None and isinstance(table_payload, dict):
+            try:
+                restored_fine_chunks = deserialize_chunks(table_payload.get("fine_chunks"))
+                restored_td_chunks = deserialize_chunks(table_payload.get("td_chunks"))
+                if serialize_chunks(restored_fine_chunks) != serialize_chunks(fine_chunks):
+                    raise IngestArtifactError("表格描述输入切片快照不一致")
+                td_chunks = restored_td_chunks
+                table_artifact = checkpoint.get("artifacts", {}).get(
+                    INGEST_STAGE_TABLE_DESCRIPTION
+                )
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "表格描述阶段产物不可复用，将回退重算 error_type=%s",
+                    type(exc).__name__,
+                )
+
         # Step 4: 表格描述生成（IDP-03）—— 软失败：单张表 LLM 失败不影响其他
-        td_chunks = await _step_table_description(fine_chunks, document_id=document_id)
+        if td_chunks is None:
+            td_chunks = await _step_table_description(fine_chunks, document_id=document_id)
+        if table_artifact is None:
+            table_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_TABLE_DESCRIPTION,
+                {
+                    "fine_chunks": serialize_chunks(fine_chunks),
+                    "td_chunks": serialize_chunks(td_chunks),
+                },
+            )
         ingest_metadata = await _set_stage_progress(
             resources,
             file_id,
@@ -985,14 +1057,28 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             stage=INGEST_STAGE_TABLE_DESCRIPTION,
             doc_metadata=ingest_metadata,
             run_id=run_id,
+            artifact=table_artifact,
         )
 
         # Step 5: 双层索引（IDP-04）—— 同时回填 fine_chunks 的 parent_chunk_id
-        fine_chunks, coarse_chunks = await _step_dual_layer_index(
-            fine_chunks,
-            td_chunk_count=len(td_chunks),
-            document_id=document_id,
-        )
+        input_fine_chunks = fine_chunks
+        if coarse_chunks is None:
+            fine_chunks, coarse_chunks = await _step_dual_layer_index(
+                fine_chunks,
+                td_chunk_count=len(td_chunks),
+                document_id=document_id,
+            )
+        if dual_artifact is None:
+            dual_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_DUAL_LAYER,
+                {
+                    "input_fine_chunks": serialize_chunks(input_fine_chunks),
+                    "fine_chunks": serialize_chunks(fine_chunks),
+                    "td_chunks": serialize_chunks(td_chunks),
+                    "coarse_chunks": serialize_chunks(coarse_chunks),
+                },
+            )
         ingest_metadata = await _set_stage_progress(
             resources,
             file_id,
@@ -1000,6 +1086,7 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             stage=INGEST_STAGE_DUAL_LAYER,
             doc_metadata=ingest_metadata,
             run_id=run_id,
+            artifact=dual_artifact,
         )
 
         # Step 6: 文档元数据提取（IDP-05）—— 软失败：失败时 doc_metadata 留空
