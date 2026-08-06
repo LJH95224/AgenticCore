@@ -24,6 +24,7 @@ from app.ingest.artifacts import (
 )
 from app.ingest.checkpoint import (
     INGEST_STAGE_COMPLETED,
+    INGEST_STAGE_DOC_METADATA,
     INGEST_STAGE_DUAL_LAYER,
     INGEST_STAGE_EMBEDDED,
     INGEST_STAGE_PARSED,
@@ -32,6 +33,7 @@ from app.ingest.checkpoint import (
     read_ingest_checkpoint,
     record_ingest_stage,
 )
+from app.ingest.doc_metadata import DocMetadata
 from app.ingest.parser import ParseError, StructuredBlock
 from app.ingest.splitter import Chunk
 from app.ingest.structured_splitter import StructuredChunk
@@ -619,6 +621,178 @@ async def test_main_reuses_table_and_dual_snapshots_when_chunk_snapshot_matches(
     dual_mock.assert_not_awaited()
     assert result["table_description_count"] == 0
     assert result["coarse_chunk_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_main_reuses_doc_metadata_snapshot_without_reextracting(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """重试时应复用绑定解析快照的文档元数据，并仍幂等写回 PG。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+
+    blocks = [
+        StructuredBlock(
+            block_id="artifact-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="artifact-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    metadata = DocMetadata(
+        doc_type="报告",
+        doc_date="2026-08",
+        language="zh",
+        key_topics=["快照"],
+        summary_brief="已持久化摘要",
+    )
+    metadata_ref = store.write_json(
+        "doc_metadata",
+        {
+            "parsed_artifact": parsed_ref,
+            "metadata": {
+                **metadata.to_dict(),
+                "summary_brief": metadata.summary_brief,
+            },
+        },
+    )
+    checkpoint_metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    checkpoint_metadata = record_ingest_stage(
+        checkpoint_metadata, INGEST_STAGE_SPLIT, artifact=split_ref
+    )
+    checkpoint_metadata = record_ingest_stage(
+        checkpoint_metadata, INGEST_STAGE_DOC_METADATA, artifact=metadata_ref
+    )
+    file_record.doc_metadata = checkpoint_metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    async def fake_doc_metadata(
+        resources, *, file_record, blocks, doc_metadata=None, precomputed=None
+    ):
+        del resources, file_record, blocks, doc_metadata
+        assert precomputed == metadata
+        return precomputed
+
+    monkeypatch.setattr(ingest_task, "_step_doc_metadata", fake_doc_metadata)
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    assert result["status"] == FILE_STATUS_COMPLETED
+
+
+def test_restore_doc_metadata_requires_matching_parsed_artifact(tmp_path):
+    """文档元数据快照不能脱离对应的解析产物复用。"""
+    source = tmp_path / "sample.txt"
+    source.write_text("内容", encoding="utf-8")
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", [{"content": "原始解析"}])
+    metadata_ref = store.write_json(
+        "doc_metadata",
+        {
+            "parsed_artifact": parsed_ref,
+            "metadata": {
+                "doc_type": "报告",
+                "doc_date": None,
+                "language": "zh",
+                "key_topics": ["测试"],
+                "summary_brief": "摘要",
+            },
+        },
+    )
+    checkpoint = record_ingest_stage(
+        {}, INGEST_STAGE_DOC_METADATA, run_id="run-1", artifact=metadata_ref
+    )
+
+    restored, reference = ingest_task._restore_doc_metadata(
+        store,
+        read_ingest_checkpoint(checkpoint),
+        parsed_artifact={**parsed_ref, "sha256": "不同解析产物"},
+    )
+
+    assert restored is None
+    assert reference is None
+
+
+@pytest.mark.asyncio
+async def test_main_persists_doc_metadata_snapshot(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """文档元数据提取成功时应保存绑定解析引用的阶段产物。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+    metadata = DocMetadata(
+        doc_type="手册",
+        doc_date=None,
+        language="zh",
+        key_topics=["入库"],
+        summary_brief="入库摘要",
+    )
+
+    async def fake_doc_metadata(resources, *, file_record, blocks, doc_metadata=None):
+        del resources, file_record, blocks, doc_metadata
+        return metadata
+
+    monkeypatch.setattr(ingest_task, "_step_doc_metadata", fake_doc_metadata)
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    metadata_updates = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) == "doc_metadata" and isinstance(value.value, dict):
+                metadata_updates.append(value.value)
+    checkpoint = read_ingest_checkpoint(metadata_updates[-1])
+    reference = checkpoint["artifacts"][INGEST_STAGE_DOC_METADATA]
+    payload = IngestArtifactStore(
+        source, run_id=checkpoint["run_id"]
+    ).read_json(reference)
+
+    assert payload["metadata"]["doc_type"] == "手册"
+    assert payload["metadata"]["summary_brief"] == "入库摘要"
 
 
 async def test_record_milvus_commit_updates_file_and_kb_count_in_one_transaction(

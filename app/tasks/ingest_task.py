@@ -31,6 +31,7 @@ import asyncio
 import dataclasses
 import hashlib
 import inspect
+import json
 import logging
 import traceback
 import uuid
@@ -67,7 +68,7 @@ from app.ingest.checkpoint import (
     record_ingest_stage,
     reset_after_external_cleanup,
 )
-from app.ingest.doc_metadata import DocMetadata, extract_doc_metadata
+from app.ingest.doc_metadata import DocMetadata, _parse_metadata, extract_doc_metadata
 from app.ingest.dual_layer import CoarseChunk, generate_coarse_chunks
 from app.ingest.ingest_quality import calculate_ingest_quality
 from app.ingest.parser import ParseError, StructuredBlock, parse_document_structured
@@ -304,6 +305,37 @@ def _restore_embedding_vectors(
     except (IngestArtifactError, TypeError, ValueError) as exc:
         logger.warning(
             "Embedding 阶段产物不可复用，将重新计算 error_type=%s",
+            type(exc).__name__,
+        )
+        return None, None
+
+
+def _restore_doc_metadata(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    *,
+    parsed_artifact: dict[str, Any] | None,
+) -> tuple[DocMetadata | None, dict[str, Any] | None]:
+    """仅在解析产物引用一致时恢复文档元数据。"""
+    payload = _read_stage_artifact(store, checkpoint, INGEST_STAGE_DOC_METADATA)
+    reference = checkpoint.get("artifacts", {}).get(INGEST_STAGE_DOC_METADATA)
+    if not isinstance(payload, dict) or not isinstance(reference, dict):
+        return None, None
+    try:
+        if not isinstance(parsed_artifact, dict) or payload.get("parsed_artifact") != parsed_artifact:
+            raise IngestArtifactError("文档元数据输入解析快照不一致")
+        metadata_payload = payload.get("metadata")
+        if not isinstance(metadata_payload, dict):
+            raise IngestArtifactError("文档元数据阶段产物字段无效")
+        metadata = _parse_metadata(
+            json.dumps(metadata_payload, ensure_ascii=False, sort_keys=True)
+        )
+        if metadata is None:
+            raise IngestArtifactError("文档元数据阶段产物无法解析")
+        return metadata, reference
+    except (IngestArtifactError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "文档元数据阶段产物不可复用，将重新提取 error_type=%s",
             type(exc).__name__,
         )
         return None, None
@@ -614,13 +646,14 @@ async def _step_doc_metadata(
     file_record: KbFile,
     blocks: list[StructuredBlock],
     doc_metadata: dict | None = None,
+    precomputed: DocMetadata | None = None,
 ) -> DocMetadata | None:
     """Step 6: 文档元数据提取（IDP-05）。
 
     成功时把 ``doc_metadata`` JSONB 与 ``summary_brief`` 写入 ``kb_files`` 表；
     失败软降级（保留两个字段为 None）。
     """
-    meta = await extract_doc_metadata(blocks)
+    meta = precomputed if precomputed is not None else await extract_doc_metadata(blocks)
     if meta is None:
         logger.warning("IDP-05 文档元数据为空（已软失败），跳过 PG 写入 file_id=%s", file_record.id)
         return None
@@ -1090,12 +1123,42 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
         )
 
         # Step 6: 文档元数据提取（IDP-05）—— 软失败：失败时 doc_metadata 留空
-        metadata_result = await _step_doc_metadata(
-            resources,
-            file_record=file_record,
-            blocks=blocks,
-            doc_metadata=ingest_metadata,
-        )
+        metadata_result: DocMetadata | None = None
+        metadata_artifact: dict[str, Any] | None = None
+        if can_resume:
+            metadata_result, metadata_artifact = _restore_doc_metadata(
+                artifact_store,
+                checkpoint,
+                parsed_artifact=parsed_artifact,
+            )
+        if metadata_result is not None:
+            # 恢复结果仍写回 PG，确保外部清理或人工修复后状态一致。
+            metadata_result = await _step_doc_metadata(
+                resources,
+                file_record=file_record,
+                blocks=blocks,
+                doc_metadata=ingest_metadata,
+                precomputed=metadata_result,
+            )
+        else:
+            metadata_result = await _step_doc_metadata(
+                resources,
+                file_record=file_record,
+                blocks=blocks,
+                doc_metadata=ingest_metadata,
+            )
+            if metadata_result is not None:
+                metadata_artifact = _write_stage_artifact(
+                    artifact_store,
+                    INGEST_STAGE_DOC_METADATA,
+                    {
+                        "parsed_artifact": parsed_artifact,
+                        "metadata": {
+                            **metadata_result.to_dict(),
+                            "summary_brief": metadata_result.summary_brief,
+                        },
+                    },
+                )
 
         # 质量报告只观察和记录，不因单个文档超门槛而阻断主链路。
         quality_report = calculate_ingest_quality(
@@ -1120,6 +1183,7 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             stage=INGEST_STAGE_DOC_METADATA,
             doc_metadata=quality_metadata,
             run_id=run_id,
+            artifact=metadata_artifact,
         )
 
         # 合并三类 chunk 后续 embedding / Milvus / NER 步骤共用此列表
