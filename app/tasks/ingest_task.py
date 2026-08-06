@@ -63,7 +63,11 @@ from app.ingest.doc_metadata import DocMetadata, extract_doc_metadata
 from app.ingest.dual_layer import CoarseChunk, generate_coarse_chunks
 from app.ingest.ingest_quality import calculate_ingest_quality
 from app.ingest.parser import ParseError, StructuredBlock, parse_document_structured
-from app.ingest.structured_splitter import StructuredChunk, split_structured_blocks
+from app.ingest.structured_splitter import (
+    StructuredChunk,
+    deduplicate_layout_noise_chunks,
+    split_structured_blocks,
+)
 from app.ingest.table_description import TableDescription, generate_table_descriptions
 from app.kg.writer import (
     bulk_link_entities_to_chunk,
@@ -797,6 +801,15 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
 
         # Step 3: 结构感知切片（IDP-02）
         fine_chunks = _step_split_structured(blocks, kb)
+        fine_chunks, deduplicated_layout_noise_count = deduplicate_layout_noise_chunks(
+            fine_chunks
+        )
+        if deduplicated_layout_noise_count:
+            logger.info(
+                "已移除 PDF 布局噪声重复 chunk file_id=%s count=%d",
+                file_id,
+                deduplicated_layout_noise_count,
+            )
         ingest_metadata = await _set_stage_progress(
             resources,
             file_id,
@@ -843,7 +856,11 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
         )
 
         # 质量报告只观察和记录，不因单个文档超门槛而阻断主链路。
-        quality_report = calculate_ingest_quality(blocks, fine_chunks)
+        quality_report = calculate_ingest_quality(
+            blocks,
+            fine_chunks,
+            deduplicated_layout_noise_count=deduplicated_layout_noise_count,
+        )
         if not quality_report.quality_passed:
             logger.warning(
                 "入库质量指标未达标 file_id=%s failures=%s",

@@ -31,6 +31,7 @@ class IngestQualityReport:
     empty_chunk_rate: float
     duplicate_chunk_count: int
     duplicate_chunk_rate: float
+    deduplicated_layout_noise_count: int
     ocr_block_count: int
     ocr_low_quality_block_count: int
     ocr_low_quality_rate: float
@@ -50,6 +51,7 @@ class IngestQualityReport:
             "empty_chunk_rate": self.empty_chunk_rate,
             "duplicate_chunk_count": self.duplicate_chunk_count,
             "duplicate_chunk_rate": self.duplicate_chunk_rate,
+            "deduplicated_layout_noise_count": self.deduplicated_layout_noise_count,
             "ocr_block_count": self.ocr_block_count,
             "ocr_low_quality_block_count": self.ocr_low_quality_block_count,
             "ocr_low_quality_rate": self.ocr_low_quality_rate,
@@ -72,12 +74,15 @@ def _normalize_content(content: str) -> str:
 def calculate_ingest_quality(
     blocks: list[StructuredBlock],
     chunks: list[StructuredChunk],
+    *,
+    deduplicated_layout_noise_count: int = 0,
 ) -> IngestQualityReport:
     """计算解析顺序、可定位、空切片和重复切片指标。
 
     ``position_index`` 是所有格式共有的源块序号，页码只作为 PDF 的补充信息。
     因此 DOCX/Markdown/TXT 即使没有页码，只要保留源块序号仍然可定位。
     重复切片按规范化后的非空内容统计，重复出现的每一次计数一次。
+    ``deduplicated_layout_noise_count`` 记录入库前已移除的 PDF 布局噪声数量。
     """
     source_block_count = len(blocks)
     fine_chunk_count = len(chunks)
@@ -149,6 +154,7 @@ def calculate_ingest_quality(
         empty_chunk_rate=empty_chunk_rate,
         duplicate_chunk_count=duplicate_chunk_count,
         duplicate_chunk_rate=duplicate_chunk_rate,
+        deduplicated_layout_noise_count=deduplicated_layout_noise_count,
         ocr_block_count=ocr_block_count,
         ocr_low_quality_block_count=ocr_low_quality_block_count,
         ocr_low_quality_rate=ocr_low_quality_rate,

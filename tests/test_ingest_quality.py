@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from app.ingest.ingest_quality import calculate_ingest_quality
 from app.ingest.parser import StructuredBlock
-from app.ingest.structured_splitter import StructuredChunk
+from app.ingest.structured_splitter import (
+    StructuredChunk,
+    deduplicate_layout_noise_chunks,
+)
 
 
 def _block(index: int, content: str) -> StructuredBlock:
@@ -75,6 +78,7 @@ def test_quality_report_passes_clean_ordered_chunks():
         "empty_chunk_rate": 0.0,
         "duplicate_chunk_count": 0,
         "duplicate_chunk_rate": 0.0,
+        "deduplicated_layout_noise_count": 0,
         "ocr_block_count": 0,
         "ocr_low_quality_block_count": 0,
         "ocr_low_quality_rate": 0.0,
@@ -92,3 +96,29 @@ def test_quality_report_marks_empty_input_as_not_passed():
     assert report.locatable_rate == 0.0
     assert "no_source_blocks" in report.quality_failures
     assert "no_chunks" in report.quality_failures
+
+
+def test_deduplicate_layout_noise_keeps_body_duplicates_and_reindexes():
+    chunks = [
+        _chunk(0, "30"),
+        _chunk(1, " 30 "),
+        _chunk(2, "正文重复内容"),
+        _chunk(3, "正文重复内容"),
+        _chunk(4, "60 ° N"),
+        _chunk(5, "60 ° n"),
+        _chunk(6, "Suomi-NPP"),
+        _chunk(7, "Suomi-NPP"),
+    ]
+
+    deduplicated, removed_count = deduplicate_layout_noise_chunks(chunks)
+
+    assert removed_count == 2
+    assert [chunk.content for chunk in deduplicated] == [
+        "30",
+        "正文重复内容",
+        "正文重复内容",
+        "60 ° N",
+        "Suomi-NPP",
+        "Suomi-NPP",
+    ]
+    assert [chunk.index for chunk in deduplicated] == list(range(len(deduplicated)))

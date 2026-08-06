@@ -17,8 +17,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from app.ingest.parser import StructuredBlock
@@ -54,6 +55,55 @@ class StructuredChunk:
 def _make_chunk_id() -> str:
     """生成唯一 chunk_id。"""
     return uuid.uuid4().hex
+
+
+_LAYOUT_NOISE_MAX_CHARS = 30
+_LAYOUT_NOISE_PATTERN = re.compile(
+    r"[\d\s\W_]*[a-z]{0,3}[\d\s\W_]*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_chunk_content(content: str) -> str:
+    """折叠空白并统一大小写，得到稳定的内容指纹。"""
+    return " ".join((content or "").split()).casefold()
+
+
+def _is_layout_noise(content: str) -> bool:
+    """判断内容是否像 PDF 图表坐标、单位或图例标签。"""
+    normalized = _normalize_chunk_content(content)
+    if not normalized or len(normalized) > _LAYOUT_NOISE_MAX_CHARS:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", normalized):
+        return False
+    return bool(_LAYOUT_NOISE_PATTERN.fullmatch(normalized))
+
+
+def deduplicate_layout_noise_chunks(
+    chunks: list[StructuredChunk],
+) -> tuple[list[StructuredChunk], int]:
+    """移除重复的 PDF 布局噪声，并返回移除数量。
+
+    解析 PDF 图表时，坐标轴刻度和图例可能被拆成多个短 chunk。只对不含中文、
+    长度较短且主要由数字/符号组成的重复内容去重，避免误删正文中的重复事实。
+    保留首个 chunk，并重新编号以维持后续稳定的 chunk_id 输入序列。
+    """
+    seen_noise: set[str] = set()
+    kept: list[StructuredChunk] = []
+    removed_count = 0
+
+    for chunk in chunks:
+        normalized = _normalize_chunk_content(chunk.content)
+        if _is_layout_noise(chunk.content):
+            if normalized in seen_noise:
+                removed_count += 1
+                continue
+            seen_noise.add(normalized)
+        kept.append(chunk)
+
+    if removed_count:
+        kept = [replace(chunk, index=index) for index, chunk in enumerate(kept)]
+    return kept, removed_count
 
 
 # ──────────────── tiktoken 长度函数 ────────────────
@@ -454,4 +504,8 @@ def _split_long_text(
     return splitter.split_text(text)
 
 
-__all__ = ["StructuredChunk", "split_structured_blocks"]
+__all__ = [
+    "StructuredChunk",
+    "deduplicate_layout_noise_chunks",
+    "split_structured_blocks",
+]
