@@ -17,6 +17,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.ingest.checkpoint import (
+    INGEST_STAGE_COMPLETED,
+    INGEST_STAGE_EMBEDDED,
+    INGEST_STAGE_PARSED,
+    read_ingest_checkpoint,
+)
 from app.ingest.parser import ParseError, StructuredBlock
 from app.ingest.splitter import Chunk
 from app.ingest.structured_splitter import StructuredChunk
@@ -251,7 +257,8 @@ def patched_pipeline(monkeypatch):
     async def _noop_dual_layer(fine_chunks, *, td_chunk_count, document_id):
         return fine_chunks, []
 
-    async def _noop_doc_meta(resources, *, file_record, blocks):
+    async def _noop_doc_meta(resources, *, file_record, blocks, doc_metadata=None):
+        del doc_metadata
         return None
 
     monkeypatch.setattr(ingest_task, "_step_table_description", _noop_table_desc)
@@ -329,6 +336,118 @@ async def test_main_persists_ingest_quality_report(patched_resources, patched_pi
         if getattr(key, "key", None) == "doc_metadata"
     )
     assert doc_metadata["_ingest_quality"] == quality
+
+
+async def test_main_persists_ordered_ingest_stage_checkpoint(
+    patched_resources, patched_pipeline
+):
+    """成功入库应持久化从解析到完成的有序阶段检查点。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    file_record = _make_file(file_id, kb_id)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    metadata_updates = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) == "doc_metadata" and isinstance(value.value, dict):
+                metadata_updates.append(value.value)
+
+    assert metadata_updates
+    checkpoint = read_ingest_checkpoint(metadata_updates[-1])
+    assert checkpoint["completed_stages"][-1] == INGEST_STAGE_COMPLETED
+    assert checkpoint["completed_stages"] == [
+        INGEST_STAGE_PARSED,
+        "split",
+        "table_description",
+        "dual_layer",
+        "doc_metadata",
+        INGEST_STAGE_EMBEDDED,
+        "milvus",
+        "ner",
+        "neo4j",
+        "bm25",
+        INGEST_STAGE_COMPLETED,
+    ]
+
+
+async def test_record_milvus_commit_updates_file_and_kb_count_in_one_transaction(
+    patched_resources,
+):
+    """Milvus 成功后文件计数与 KB 计数必须在同一 PG 事务中更新。"""
+    mock_resources, mock_db, _ = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    metadata = {"_ingest_checkpoint": {"version": "p1-v1"}}
+
+    await ingest_task._record_milvus_commit(
+        mock_resources,
+        file_id,
+        kb_id,
+        old_chunk_count=3,
+        new_chunk_count=5,
+        doc_metadata=metadata,
+    )
+
+    assert mock_db.execute.await_count == 2
+    file_values = getattr(mock_db.execute.await_args_list[0].args[0], "_values", {})
+    assert next(value.value for key, value in file_values.items() if getattr(key, "key", None) == "chunk_count") == 5
+    mock_db.commit.assert_awaited_once()
+
+
+async def test_mark_failed_safe_resets_external_checkpoint_after_cleanup(monkeypatch):
+    """失败补偿清理外存后不得让重试误跳过已被删除的外存阶段。"""
+    from contextlib import asynccontextmanager
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    row = MagicMock()
+    row.doc_metadata = {
+        "_ingest_checkpoint": {
+            "version": "p1-v1",
+            "run_id": "run-1",
+            "completed_stages": ["parsed", "embedded", "milvus", "completed"],
+            "last_completed_stage": "completed",
+        }
+    }
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = row
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock(return_value=mock_result)
+    mock_db.commit = AsyncMock()
+    resources = MagicMock()
+
+    @asynccontextmanager
+    async def _db_factory():
+        yield mock_db
+
+    resources.db = _db_factory
+
+    @asynccontextmanager
+    async def _fake_task_resources():
+        yield resources
+
+    monkeypatch.setattr(ingest_task, "task_resources", _fake_task_resources)
+    monkeypatch.setattr(ingest_task, "_cleanup_milvus_chunks_for_file", AsyncMock())
+    monkeypatch.setattr(ingest_task, "_cleanup_neo4j_document_for_file", AsyncMock())
+
+    await ingest_task._mark_failed_safe(
+        str(file_id), kb_id=str(kb_id), error_message="TimeoutError: down"
+    )
+
+    values = getattr(mock_db.execute.await_args_list[-1].args[0], "_values", {})
+    doc_metadata = next(
+        value.value for key, value in values.items() if getattr(key, "key", None) == "doc_metadata"
+    )
+    checkpoint = read_ingest_checkpoint(doc_metadata)
+    assert checkpoint["completed_stages"] == ["parsed", "embedded"]
+    assert checkpoint["last_completed_stage"] == INGEST_STAGE_EMBEDDED
 
 
 async def test_main_load_file_record_not_found(patched_resources):

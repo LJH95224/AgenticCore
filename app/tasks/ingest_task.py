@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import inspect
 import logging
 import traceback
 import uuid
@@ -40,6 +41,24 @@ from sqlalchemy import select, update
 
 from app.core.async_utils import gather_with_timeout
 from app.core.config import get_settings
+from app.ingest.checkpoint import (
+    INGEST_CHECKPOINT_KEY,
+    INGEST_STAGE_BM25,
+    INGEST_STAGE_COMPLETED,
+    INGEST_STAGE_DOC_METADATA,
+    INGEST_STAGE_DUAL_LAYER,
+    INGEST_STAGE_EMBEDDED,
+    INGEST_STAGE_MILVUS,
+    INGEST_STAGE_NEO4J,
+    INGEST_STAGE_NER,
+    INGEST_STAGE_PARSED,
+    INGEST_STAGE_SPLIT,
+    INGEST_STAGE_TABLE_DESCRIPTION,
+    can_resume_ingest,
+    read_ingest_checkpoint,
+    record_ingest_stage,
+    reset_after_external_cleanup,
+)
 from app.ingest.doc_metadata import DocMetadata, extract_doc_metadata
 from app.ingest.dual_layer import CoarseChunk, generate_coarse_chunks
 from app.ingest.ingest_quality import calculate_ingest_quality
@@ -175,6 +194,36 @@ async def _set_progress(
         await session.commit()
 
 
+async def _set_stage_progress(
+    resources: TaskResources,
+    file_id: uuid.UUID,
+    *,
+    progress: int,
+    stage: str,
+    doc_metadata: dict,
+    run_id: str,
+    status: str | None = None,
+    chunk_count: int | None = None,
+    entity_count: int | None = None,
+) -> dict:
+    """记录阶段检查点并同步推进度。"""
+    checkpointed_metadata = record_ingest_stage(
+        doc_metadata,
+        stage,
+        run_id=run_id,
+    )
+    await _set_progress(
+        resources,
+        file_id,
+        progress=progress,
+        status=status,
+        chunk_count=chunk_count,
+        entity_count=entity_count,
+        doc_metadata=checkpointed_metadata,
+    )
+    return checkpointed_metadata
+
+
 async def _load_file_record(
     resources: TaskResources, file_id: uuid.UUID
 ) -> tuple[KbFile, KnowledgeBase]:
@@ -199,17 +248,34 @@ async def _load_file_record(
     return f, kb
 
 
-async def _bump_kb_chunk_count(
-    resources: TaskResources, kb_id: uuid.UUID, delta: int
+async def _record_milvus_commit(
+    resources: TaskResources,
+    file_id: uuid.UUID,
+    kb_id: uuid.UUID,
+    *,
+    old_chunk_count: int,
+    new_chunk_count: int,
+    doc_metadata: dict,
 ) -> None:
-    """原子地把 KB.chunk_count += delta。"""
-    if delta == 0:
-        return
+    """原子记录 Milvus 阶段、文件切片数和 KB 冗余计数。"""
     async with resources.db() as session:
+        await session.execute(
+            update(KbFile)
+            .where(KbFile.id == file_id)
+            .values(
+                progress=PROGRESS_MILVUS,
+                chunk_count=new_chunk_count,
+                doc_metadata=doc_metadata,
+            )
+        )
         await session.execute(
             update(KnowledgeBase)
             .where(KnowledgeBase.id == kb_id)
-            .values(chunk_count=KnowledgeBase.chunk_count + delta)
+            .values(
+                chunk_count=KnowledgeBase.chunk_count
+                - old_chunk_count
+                + new_chunk_count
+            )
         )
         await session.commit()
 
@@ -462,6 +528,7 @@ async def _step_doc_metadata(
     *,
     file_record: KbFile,
     blocks: list[StructuredBlock],
+    doc_metadata: dict | None = None,
 ) -> DocMetadata | None:
     """Step 6: 文档元数据提取（IDP-05）。
 
@@ -474,11 +541,20 @@ async def _step_doc_metadata(
         return None
 
     async with resources.db() as session:
+        metadata_payload = meta.to_dict()
+        if doc_metadata:
+            metadata_payload.update(
+                {
+                    key: value
+                    for key, value in doc_metadata.items()
+                    if key.startswith("_")
+                }
+            )
         await session.execute(
             update(KbFile)
             .where(KbFile.id == file_record.id)
             .values(
-                doc_metadata=meta.to_dict(),
+                doc_metadata=metadata_payload,
                 summary_brief=meta.summary_brief,
             )
         )
@@ -685,29 +761,63 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
     kb_id = uuid.UUID(kb_id_str)
 
     async with task_resources() as resources:
-        # Step 1: 标记 processing
-        await _set_progress(
-            resources, file_id, progress=PROGRESS_START, status=FILE_STATUS_PROCESSING
-        )
         file_record, kb = await _load_file_record(resources, file_id)
         if file_record.kb_id != kb_id:
             raise ValueError(
                 f"file_id={file_id} 实际 kb_id={file_record.kb_id} 与传入 {kb_id} 不一致"
             )
 
+        # 检查点只记录阶段，不保存大文档中间产物；重试时会重放纯计算阶段。
+        ingest_metadata = dict(file_record.doc_metadata or {})
+        checkpoint = read_ingest_checkpoint(ingest_metadata)
+        can_resume = can_resume_ingest(file_record.status, ingest_metadata)
+        run_id = checkpoint["run_id"] if can_resume else uuid.uuid4().hex
+        if not can_resume:
+            ingest_metadata.pop(INGEST_CHECKPOINT_KEY, None)
+
+        # Step 1: 标记 processing
+        await _set_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_START,
+            status=FILE_STATUS_PROCESSING,
+            doc_metadata=ingest_metadata,
+        )
+
         # Step 2: 结构感知解析（IDP-01）
         blocks = await _step_parse_structured(file_record)
-        await _set_progress(resources, file_id, progress=PROGRESS_PARSED)
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_PARSED,
+            stage=INGEST_STAGE_PARSED,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+        )
 
         # Step 3: 结构感知切片（IDP-02）
         fine_chunks = _step_split_structured(blocks, kb)
-        await _set_progress(resources, file_id, progress=PROGRESS_SPLIT)
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_SPLIT,
+            stage=INGEST_STAGE_SPLIT,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+        )
 
         document_id = str(file_record.id)
 
         # Step 4: 表格描述生成（IDP-03）—— 软失败：单张表 LLM 失败不影响其他
         td_chunks = await _step_table_description(fine_chunks, document_id=document_id)
-        await _set_progress(resources, file_id, progress=PROGRESS_TABLE_DESC)
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_TABLE_DESC,
+            stage=INGEST_STAGE_TABLE_DESCRIPTION,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+        )
 
         # Step 5: 双层索引（IDP-04）—— 同时回填 fine_chunks 的 parent_chunk_id
         fine_chunks, coarse_chunks = await _step_dual_layer_index(
@@ -715,11 +825,21 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             td_chunk_count=len(td_chunks),
             document_id=document_id,
         )
-        await _set_progress(resources, file_id, progress=PROGRESS_SUMMARY)
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_SUMMARY,
+            stage=INGEST_STAGE_DUAL_LAYER,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+        )
 
         # Step 6: 文档元数据提取（IDP-05）—— 软失败：失败时 doc_metadata 留空
         metadata_result = await _step_doc_metadata(
-            resources, file_record=file_record, blocks=blocks
+            resources,
+            file_record=file_record,
+            blocks=blocks,
+            doc_metadata=ingest_metadata,
         )
 
         # 质量报告只观察和记录，不因单个文档超门槛而阻断主链路。
@@ -730,17 +850,17 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
                 file_id,
                 ",".join(quality_report.quality_failures),
             )
-        quality_metadata = dict(
-            metadata_result.to_dict()
-            if metadata_result is not None
-            else (file_record.doc_metadata or {})
-        )
+        quality_metadata = dict(ingest_metadata)
+        if metadata_result is not None:
+            quality_metadata.update(metadata_result.to_dict())
         quality_metadata["_ingest_quality"] = quality_report.to_dict()
-        await _set_progress(
+        ingest_metadata = await _set_stage_progress(
             resources,
             file_id,
             progress=PROGRESS_DOC_META,
+            stage=INGEST_STAGE_DOC_METADATA,
             doc_metadata=quality_metadata,
+            run_id=run_id,
         )
 
         # 合并三类 chunk 后续 embedding / Milvus / NER 步骤共用此列表
@@ -749,7 +869,14 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
 
         # Step 7: 批量向量嵌入（自然包含三类 chunk）
         vectors = await _step_embed(chunks)
-        await _set_progress(resources, file_id, progress=PROGRESS_EMBEDDED)
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_EMBEDDED,
+            stage=INGEST_STAGE_EMBEDDED,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+        )
         logger.info("embedding 完成 file_id=%s vectors=%d", file_id, len(vectors))
 
         # Step 9: NER —— 仅对 fine_chunks 跑（粗粒度摘要 + 表格描述都是合成文本，
@@ -758,6 +885,11 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
         entity_count_total = sum(len(es) for es in chunk_entities_fine)
         chunk_entities = (
             chunk_entities_fine + [[] for _ in td_chunks] + [[] for _ in coarse_chunks]
+        )
+        ingest_metadata = record_ingest_stage(
+            ingest_metadata,
+            INGEST_STAGE_NER,
+            run_id=run_id,
         )
 
         # Step 8: Milvus V2 写入（携带 entity_tags + 结构元数据 + parent_chunk_id + is_summary）
@@ -770,17 +902,31 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             vectors=vectors,
             chunk_entities=chunk_entities,
         )
-        await _set_progress(
-            resources, file_id, progress=PROGRESS_MILVUS, chunk_count=len(chunks)
+        ingest_metadata = record_ingest_stage(
+            ingest_metadata,
+            INGEST_STAGE_MILVUS,
+            run_id=run_id,
         )
-        await _bump_kb_chunk_count(resources, kb_id, delta=len(chunks))
+        await _record_milvus_commit(
+            resources,
+            file_id,
+            kb_id,
+            old_chunk_count=int(file_record.chunk_count or 0),
+            new_chunk_count=len(chunks),
+            doc_metadata=ingest_metadata,
+        )
 
         # Step 9 progress 锚点
         await _set_progress(
-            resources, file_id, progress=PROGRESS_NER, entity_count=entity_count_total
+            resources,
+            file_id,
+            progress=PROGRESS_NER,
+            entity_count=entity_count_total,
+            doc_metadata=ingest_metadata,
         )
 
         # Step 9b: Neo4j 写入（软失败）
+        neo4j_error: Exception | None = None
         try:
             written_entity_count = await _step_neo4j_write(
                 resources,
@@ -791,15 +937,32 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("Neo4j 写入失败（软失败） file_id=%s: %s", file_id, e)
-            await _mark_neo4j_degraded(resources, file_id, e)
+            neo4j_error = e
             written_entity_count = 0
+        ingest_metadata = record_ingest_stage(
+            ingest_metadata,
+            INGEST_STAGE_NEO4J,
+            run_id=run_id,
+        )
 
         # Step 10: BM25 稀疏向量确认（V2 Schema BM25 Function 已在 Step 8 自动生成）
         _step_bm25_auto()
-        await _set_progress(resources, file_id, progress=PROGRESS_BM25)
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_BM25,
+            stage=INGEST_STAGE_BM25,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+        )
 
         # Step 11: 完成
         completed_at = datetime.now(timezone.utc)
+        ingest_metadata = record_ingest_stage(
+            ingest_metadata,
+            INGEST_STAGE_COMPLETED,
+            run_id=run_id,
+        )
         await _set_progress(
             resources,
             file_id,
@@ -807,7 +970,10 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             status=FILE_STATUS_COMPLETED,
             completed_at=completed_at,
             entity_count=written_entity_count,
+            doc_metadata=ingest_metadata,
         )
+        if neo4j_error is not None:
+            await _mark_neo4j_degraded(resources, file_id, neo4j_error)
 
         return {
             "file_id": file_id_str,
@@ -1017,13 +1183,25 @@ async def _mark_failed_safe(file_id: str, *, kb_id: str, error_message: str) -> 
         await _cleanup_milvus_chunks_for_file(resources, kb_uuid, file_uuid)
         await _cleanup_neo4j_document_for_file(resources, kb_uuid, file_uuid)
         async with resources.db() as session:
+            result = await session.execute(
+                select(KbFile).where(KbFile.id == file_uuid)
+            )
+            row = None
+            if result is not None:
+                row = result.scalar_one_or_none()
+                if inspect.isawaitable(row):
+                    row = await row
+            values = {
+                "status": FILE_STATUS_FAILED,
+                "error_message": error_message[:2000],
+            }
+            current_metadata = getattr(row, "doc_metadata", None)
+            if isinstance(current_metadata, dict) and INGEST_CHECKPOINT_KEY in current_metadata:
+                values["doc_metadata"] = reset_after_external_cleanup(current_metadata)
             await session.execute(
                 update(KbFile)
                 .where(KbFile.id == file_uuid)
-                .values(
-                    status=FILE_STATUS_FAILED,
-                    error_message=error_message[:2000],
-                )
+                .values(**values)
             )
             await session.commit()
 
