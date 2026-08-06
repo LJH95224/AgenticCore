@@ -277,6 +277,38 @@ def _write_stage_artifact(
         return None
 
 
+def _restore_embedding_vectors(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    chunks: list[StructuredChunk],
+) -> tuple[list[list[float]] | None, dict[str, Any] | None]:
+    """仅在 chunk 快照完全一致时恢复已持久化向量。"""
+    payload = _read_stage_artifact(store, checkpoint, INGEST_STAGE_EMBEDDED)
+    reference = checkpoint.get("artifacts", {}).get(INGEST_STAGE_EMBEDDED)
+    if not isinstance(payload, dict) or not isinstance(reference, dict):
+        return None, None
+    try:
+        restored_chunks = deserialize_chunks(payload.get("chunks"))
+        vectors = payload.get("vectors")
+        if serialize_chunks(restored_chunks) != serialize_chunks(chunks):
+            raise IngestArtifactError("Embedding 阶段 chunk 快照不一致")
+        if not isinstance(vectors, list) or len(vectors) != len(chunks):
+            raise IngestArtifactError("Embedding 阶段向量数量不一致")
+        if any(
+            not isinstance(vector, list)
+            or not all(isinstance(value, (int, float)) for value in vector)
+            for vector in vectors
+        ):
+            raise IngestArtifactError("Embedding 阶段向量格式无效")
+        return vectors, reference
+    except (IngestArtifactError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Embedding 阶段产物不可复用，将重新计算 error_type=%s",
+            type(exc).__name__,
+        )
+        return None, None
+
+
 async def _load_file_record(
     resources: TaskResources, file_id: uuid.UUID
 ) -> tuple[KbFile, KnowledgeBase]:
@@ -1008,7 +1040,26 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
         chunks = fine_chunks + td_chunks + coarse_chunks
 
         # Step 7: 批量向量嵌入（自然包含三类 chunk）
-        vectors = await _step_embed(chunks)
+        vectors: list[list[float]] | None = None
+        embedded_artifact: dict[str, Any] | None = None
+        if can_resume:
+            vectors, embedded_artifact = _restore_embedding_vectors(
+                artifact_store,
+                checkpoint,
+                chunks,
+            )
+            if vectors is not None:
+                logger.info("复用已持久化 Embedding 向量 file_id=%s", file_id)
+        if vectors is None:
+            vectors = await _step_embed(chunks)
+            embedded_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_EMBEDDED,
+                {
+                    "chunks": serialize_chunks(chunks),
+                    "vectors": vectors,
+                },
+            )
         ingest_metadata = await _set_stage_progress(
             resources,
             file_id,
@@ -1016,6 +1067,7 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             stage=INGEST_STAGE_EMBEDDED,
             doc_metadata=ingest_metadata,
             run_id=run_id,
+            artifact=embedded_artifact,
         )
         logger.info("embedding 完成 file_id=%s vectors=%d", file_id, len(vectors))
 
