@@ -14,7 +14,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.api import error_codes
 from app.api.deps import DBSessionDep
 from app.api.exceptions import BusinessError
-from app.schemas.v2.chat import ChatRequest
+from app.schemas.v2.chat import ChatRequest, ErrorEvent
 from app.schemas.v2.message import MessageItem, MessageListResponse
 from app.schemas.v2.session import (
     SessionCreateRequest,
@@ -205,12 +205,25 @@ async def chat_stream(
     )
 
     async def event_generator():
-        async for sse_event in chat_service.stream_chat(
-            db, session_id, body.content, kb_ids=body.kb_ids
-        ):
+        try:
+            async for sse_event in chat_service.stream_chat(
+                db,
+                session_id,
+                body.content,
+                kb_ids=body.kb_ids,
+                evaluation_fault=body.evaluation_fault,
+            ):
+                yield {
+                    "event": sse_event.event,
+                    "data": sse_event.model_dump_json(by_alias=True),
+                }
+        except Exception:  # noqa: BLE001
+            # SSE 握手后无法再切换为 HTTP 错误，必须发送完整的脱敏终止事件。
+            logger.exception("SSE Agent 执行失败 session=%s", session_id)
+            error_event = ErrorEvent()
             yield {
-                "event": sse_event.event,
-                "data": sse_event.model_dump_json(by_alias=True),
+                "event": error_event.event,
+                "data": error_event.model_dump_json(by_alias=True),
             }
 
     return EventSourceResponse(event_generator())

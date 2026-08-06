@@ -507,6 +507,47 @@ class TestMultiQueryRRF:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("strategy", "sub_queries", "expected_calls"),
+        [("none", [], 1), ("multi_query", ["子问题"], 2)],
+    )
+    async def test_do_retrieve_passes_resolved_bm25_to_all_searches(
+        self, strategy, sub_queries, expected_calls
+    ):
+        """单路和多路检索都必须使用解析后的 BM25 开关。"""
+        from app.api.v2.endpoints.query import _do_retrieve
+        from app.rag.query_rewriter import RewriteResult
+        from app.schemas.v2.query import QueryRequest
+
+        resolved = SimpleNamespace(
+            query_rewrite=strategy,
+            top_k=5,
+            rrf_k=60,
+            reranker_enable=False,
+            similarity_threshold=None,
+            bm25_enable=False,
+        )
+        search = AsyncMock(return_value=[])
+
+        with patch("app.api.v2.endpoints.query.hybrid_search", new=search):
+            await _do_retrieve(
+                body=QueryRequest(query="原问题"),
+                rewrite_result=RewriteResult(
+                    rewritten_text=None,
+                    sub_queries=sub_queries,
+                ),
+                entity_tags=[],
+                resolved=resolved,
+                settings=SimpleNamespace(),
+            )
+
+        assert search.await_count == expected_calls
+        assert all(
+            call.kwargs["bm25_enable"] is False
+            for call in search.await_args_list
+        )
+
+    @pytest.mark.asyncio
     async def test_same_chunk_in_multiple_paths_score_accumulates(self):
         """同一 chunk 在多路命中，归一化 RRF 分数累加，排名靠前。"""
         from app.api.v2.endpoints.query import _multi_query_search

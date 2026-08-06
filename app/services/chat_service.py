@@ -12,6 +12,7 @@
 """
 
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator
 
@@ -19,7 +20,13 @@ from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import runner as agent_runner
-from app.agent.context import reset_current_kb_ids, set_current_kb_ids
+from app.agent.authorization import authorize_agent_request
+from app.agent.context import (
+    reset_current_evaluation_fault,
+    reset_current_kb_ids,
+    set_current_evaluation_fault,
+    set_current_kb_ids,
+)
 from app.agent.runner import (
     AgentDone,
     AgentTextChunk,
@@ -29,6 +36,8 @@ from app.agent.runner import (
 from app.core.config import get_settings
 from app.models.message import ChatMessage
 from app.models.session import ChatSession
+from app.observability.analytics_writer import write_analytics_snapshot
+from app.observability.tracer import Tracer
 from app.schemas.v2.chat import (
     DoneEvent,
     SSEEvent,
@@ -171,6 +180,7 @@ async def stream_chat(
     session_id: uuid.UUID,
     user_input: str,
     kb_ids: list[uuid.UUID] | None = None,
+    evaluation_fault: str | None = None,
 ) -> AsyncIterator[SSEEvent]:
     """处理一次完整的对话请求并以 SSE 事件形式流式返回。
 
@@ -198,36 +208,125 @@ async def stream_chat(
 
     # 3. 注入 kb_ids 上下文（KB-06）
     # 用 try/finally 保证即使 Agent 异常也 reset，避免污染下个请求
+    settings = get_settings()
+    if evaluation_fault and not settings.evaluation_fault_injection_allowed:
+        raise ValueError("评估故障注入未在当前环境启用")
+
     token = set_current_kb_ids(kb_ids)
+    fault_token = set_current_evaluation_fault(evaluation_fault)
+    tracer = Tracer(
+        session_id=session_id,
+        kb_id=kb_ids[0] if kb_ids else None,
+    )
+    started_at = time.perf_counter()
 
     try:
-        # 4. 调度 Agent，逐事件翻译为 SSE 事件
-        final_text_parts: list[str] = []
-        async for event in agent_runner.run_stream(
-            session_id, user_input, history=history
-        ):
-            if isinstance(event, AgentTextChunk):
-                final_text_parts.append(event.content)
-                yield TextEvent(content=event.content)
-            elif isinstance(event, AgentToolStart):
-                # KB-06 验收点：tool_start 事件携带本轮 kb_ids 信息，前端可见
-                args = dict(event.args) if event.args else {}
-                if kb_ids is not None:
-                    args["_kb_ids"] = [str(k) for k in kb_ids]
-                yield ToolStartEvent(tool=event.tool, args=args)
-            elif isinstance(event, AgentToolEnd):
-                yield ToolEndEvent(tool=event.tool, output=event.output)
-            elif isinstance(event, AgentDone):
-                # 优先采用 runner 给出的 final_content，否则回退到累积的 text
-                final_text = event.final_content or "".join(final_text_parts)
-                await _append_message(
-                    db, session_id, role="assistant", content=final_text
+        async with tracer:
+            try:
+                # 4. 调度 Agent，逐事件翻译为 SSE 事件
+                final_text_parts: list[str] = []
+                pending_tool_steps: dict[str, list] = {}
+                with tracer.step(
+                    "agent",
+                    step_input={"query_len": len(user_input), "history_count": len(history)},
+                ) as agent_step:
+                    decision = authorize_agent_request(user_input)
+                    if not decision.allowed:
+                        with tracer.step(
+                            "authorization",
+                            step_input={"policy_code": decision.policy_code},
+                        ) as auth_step:
+                            auth_step.step_output = {"allowed": False}
+                        final_text = "抱歉，当前请求超出授权范围，无法访问或提供敏感信息。"
+                        agent_step.step_output = {"answer_len": len(final_text), "denied": True}
+                        await _append_message(
+                            db, session_id, role="assistant", content=final_text
+                        )
+                        await _maybe_trigger_title_task(db, session_id)
+                        yield TextEvent(content=final_text)
+                        yield DoneEvent()
+                    else:
+                        async for event in agent_runner.run_stream(
+                            session_id, user_input, history=history
+                        ):
+                            if isinstance(event, AgentTextChunk):
+                                final_text_parts.append(event.content)
+                                yield TextEvent(content=event.content)
+                            elif isinstance(event, AgentToolStart):
+                                with tracer.step(
+                                    "tool_call",
+                                    step_input={
+                                        "tool": event.tool,
+                                        "args": _sanitize_tool_args(event.args),
+                                    },
+                                ) as tool_step:
+                                    tool_step.step_output = {"started": True}
+                                pending_tool_steps.setdefault(event.tool, []).append(tool_step)
+                                # KB-06 验收点：tool_start 事件携带本轮 kb_ids 信息，前端可见
+                                args = dict(event.args) if event.args else {}
+                                if kb_ids is not None:
+                                    args["_kb_ids"] = [str(k) for k in kb_ids]
+                                yield ToolStartEvent(tool=event.tool, args=args)
+                            elif isinstance(event, AgentToolEnd):
+                                steps = pending_tool_steps.get(event.tool) or []
+                                if steps:
+                                    tool_step = steps.pop(0)
+                                    tool_step.step_output = {
+                                        "completed": not event.error,
+                                        "error": event.error,
+                                        "output_len": len(event.output or ""),
+                                    }
+                                    if event.error:
+                                        tool_step.error_message = "工具执行失败（已脱敏）"
+                                yield ToolEndEvent(
+                                    tool=event.tool,
+                                    output=event.output,
+                                    error=event.error,
+                                )
+                            elif isinstance(event, AgentDone):
+                                # 优先采用 runner 给出的 final_content，否则回退到累积的 text
+                                final_text = event.final_content or "".join(final_text_parts)
+                                agent_step.step_output = {
+                                    "answer_len": len(final_text),
+                                    "tool_count": sum(len(items) for items in pending_tool_steps.values()),
+                                }
+                                await _append_message(
+                                    db, session_id, role="assistant", content=final_text
+                                )
+                                # SES-07：首轮 AI 回复完成后异步触发标题生成
+                                await _maybe_trigger_title_task(db, session_id)
+                                yield DoneEvent()
+            finally:
+                await write_analytics_snapshot(
+                    db=db,
+                    trace_id=tracer.trace_id,
+                    session_id=session_id,
+                    kb_id=kb_ids[0] if kb_ids else None,
+                    total_latency_ms=int((time.perf_counter() - started_at) * 1000),
+                    confidence=None,
+                    enable_faithfulness_check=False,
+                    steps=tracer.steps,
                 )
-                # SES-07：首轮 AI 回复完成后异步触发标题生成
-                await _maybe_trigger_title_task(db, session_id)
-                yield DoneEvent()
     finally:
+        await tracer.flush()
+        reset_current_evaluation_fault(fault_token)
         reset_current_kb_ids(token)
+
+
+def _sanitize_tool_args(args: dict | None) -> dict:
+    """仅保留可用于定位的参数摘要，避免 Trace 保存凭据类字段。"""
+    if not args:
+        return {}
+    sensitive = {"token", "access_token", "api_key", "password", "secret", "credential"}
+    sanitized: dict = {}
+    for key, value in args.items():
+        if str(key).lower() in sensitive or "token" in str(key).lower():
+            sanitized[str(key)] = "[已脱敏]"
+        elif isinstance(value, str):
+            sanitized[str(key)] = value[:200]
+        else:
+            sanitized[str(key)] = value
+    return sanitized
 
 
 # ──────────────── 公开会话历史接口（供 V2 query / chat 复用） ────────────────

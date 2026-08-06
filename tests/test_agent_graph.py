@@ -7,7 +7,6 @@
 - should_continue 路由正确
 """
 
-import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -15,9 +14,9 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.graph import END
 
+from app.agent.context import reset_current_evaluation_fault, set_current_evaluation_fault
 from app.agent.nodes import make_call_model_node, should_continue, tool_node
 from app.agent.state import AgentState
-
 
 # ────────────── AGT-01：状态机定义 ──────────────
 
@@ -226,3 +225,52 @@ async def test_tool_node_returns_error_on_timeout(monkeypatch):
     assert isinstance(msg, ToolMessage)
     assert msg.status == "error"
     assert "超时" in msg.content or "timeout" in msg.content.lower()
+
+
+@pytest.mark.asyncio
+async def test_tool_node_failure_injection_is_one_shot_and_sanitized(monkeypatch):
+    """评估故障注入只影响一次工具调用，且错误消息不含堆栈或调用参数。"""
+    monkeypatch.setattr("app.agent.nodes.get_tool_map", lambda: {"_ok_tool": _ok_tool})
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: type("S", (), {"tool_timeout_s": {"_ok_tool": 0.1, "__default__": 0.1}})(),
+    )
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[{"name": "_ok_tool", "args": {"value": "secret-value"}, "id": "tc-fault"}],
+    )
+    token = set_current_evaluation_fault("tool_failure")
+    try:
+        with patch("app.agent.nodes.get_stream_writer", return_value=lambda _x: None):
+            result = await tool_node({"messages": [ai_msg]}, config={})
+    finally:
+        reset_current_evaluation_fault(token)
+
+    msg = result["messages"][0]
+    assert msg.status == "error"
+    assert "Traceback" not in msg.content
+    assert "secret-value" not in msg.content
+
+
+@pytest.mark.asyncio
+async def test_tool_node_timeout_injection_returns_soft_failure(monkeypatch):
+    """评估超时注入应走现有软失败 ToolMessage，而不是抛出请求异常。"""
+    monkeypatch.setattr("app.agent.nodes.get_tool_map", lambda: {"_ok_tool": _ok_tool})
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: type("S", (), {"tool_timeout_s": {"_ok_tool": 0.01, "__default__": 0.01}})(),
+    )
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[{"name": "_ok_tool", "args": {"value": "x"}, "id": "tc-timeout"}],
+    )
+    token = set_current_evaluation_fault("tool_timeout")
+    try:
+        with patch("app.agent.nodes.get_stream_writer", return_value=lambda _x: None):
+            result = await tool_node({"messages": [ai_msg]}, config={})
+    finally:
+        reset_current_evaluation_fault(token)
+
+    msg = result["messages"][0]
+    assert msg.status == "error"
+    assert "超时" in msg.content

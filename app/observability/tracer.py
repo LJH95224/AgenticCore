@@ -25,9 +25,9 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Generator
 
 from app.core.config import get_settings
 
@@ -93,8 +93,9 @@ class Tracer:
         self._total_latency_ms: int | None = None
         self._enabled: bool = True
         self._parent_stack: list[str] = []  # 当前嵌套的 parent step_type
+        self._flush_task: asyncio.Task | None = None
 
-    async def __aenter__(self) -> "Tracer":
+    async def __aenter__(self) -> Tracer:
         settings = get_settings()
         self._enabled = settings.trace_enable
 
@@ -117,6 +118,7 @@ class Tracer:
         # 让 ASGI worker 能去处理下一个请求。task 异常仅 warning，不冒泡到业务。
         try:
             task = asyncio.create_task(self._flush_to_db())
+            self._flush_task = task
             task.add_done_callback(_trace_flush_done)
         except RuntimeError as e:
             # 极端边角：当前线程没有 running event loop（如同步 fixture
@@ -133,6 +135,30 @@ class Tracer:
             len(self.steps),
             self._total_latency_ms,
         )
+
+    async def flush(self) -> None:
+        """等待当前 Trace 写入完成，供 SSE 连接关闭前调用。
+
+        默认生命周期仍保持 fire-and-forget；需要强一致收尾的调用方可以显式
+        等待该方法，且写入失败只记录 warning，不反向破坏业务响应。
+        """
+        if not self._enabled:
+            return
+        task = self._flush_task
+        if task is None:
+            try:
+                await self._flush_to_db()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Trace 显式 flush 失败（已忽略）: %s", exc)
+            return
+        try:
+            await task
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Trace 显式等待写入失败（已忽略）: %s", exc)
+        finally:
+            self._flush_task = None
 
     @contextmanager
     def step(
@@ -189,6 +215,7 @@ class Tracer:
         通过 AsyncSessionLocal 走与业务层一致的 asyncpg 引擎。
         """
         from sqlalchemy import insert
+
         from app.db.session import AsyncSessionLocal
         from app.models.agent_trace import AgentTrace
 

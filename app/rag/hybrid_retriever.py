@@ -42,7 +42,8 @@ class HybridSearchResult:
         "chunk_id", "content", "document_id", "score",
         "vector_score", "bm25_score", "rrf_score", "rerank_score",
         "entity_tags", "heading_path", "block_type",
-        "page_number", "metadata", "source_collection",
+        "page_number", "position_index", "parent_chunk_id", "is_summary",
+        "metadata", "source_collection",
     )
 
     def __init__(
@@ -60,6 +61,9 @@ class HybridSearchResult:
         heading_path: list[str] | None = None,
         block_type: str = "",
         page_number: int | None = None,
+        position_index: int | None = None,
+        parent_chunk_id: str | None = None,
+        is_summary: bool = False,
         metadata: dict | None = None,
         source_collection: str = "",
     ):
@@ -75,6 +79,9 @@ class HybridSearchResult:
         self.heading_path = heading_path or []
         self.block_type = block_type
         self.page_number = page_number
+        self.position_index = position_index
+        self.parent_chunk_id = parent_chunk_id
+        self.is_summary = is_summary
         self.metadata = metadata or {}
         self.source_collection = source_collection
 
@@ -91,6 +98,7 @@ async def hybrid_search(
     entity_tags: list[str] | None = None,
     reranker_enable: bool = True,
     similarity_threshold: float | None = None,
+    bm25_enable: bool | None = None,
 ) -> list[HybridSearchResult]:
     """混合检索：稠密向量 + BM25 + RRF 融合。
 
@@ -103,11 +111,13 @@ async def hybrid_search(
         reranker_enable: 是否启用 Reranker 精排；False 时跳过精排步骤
         similarity_threshold: 运行时覆盖 Reranker 过滤阈值；
             不传则用 reranker 实例的默认值（settings.reranker_similarity_threshold）
+        bm25_enable: 运行时覆盖 BM25 开关；不传则使用 settings.bm25_enable
 
     Returns:
         HybridSearchResult 列表，按融合分数降序
     """
     settings = get_settings()
+    effective_bm25_enable = settings.bm25_enable if bm25_enable is None else bm25_enable
     current_role = get_current_role()
     current_kb_ids = get_current_kb_ids()
 
@@ -154,13 +164,16 @@ async def hybrid_search(
         "heading_path",
         "block_type",
         "page_number",
+        "position_index",
+        "parent_chunk_id",
+        "is_summary",
     ]
 
     logger.info(
         "hybrid_search: query=%r top_k=%d bm25=%s collections=%s",
         query[:60],
         top_k,
-        settings.bm25_enable,
+        effective_bm25_enable,
         target_collections,
     )
 
@@ -191,12 +204,21 @@ async def hybrid_search(
                 top_k=top_k,
                 filter_expr=filter_expr,
                 output_fields=output_fields,
-                bm25_enable=settings.bm25_enable,
+                bm25_enable=effective_bm25_enable,
                 rrf_k=settings.rrf_k,
                 timeout_s=settings.milvus_search_timeout_s,
             )
             all_results.extend(results)
         except Exception as e:  # noqa: BLE001
+            if not effective_bm25_enable:
+                logger.warning(
+                    "hybrid_search: collection=%s 稠密检索失败: %s",
+                    collection,
+                    e,
+                )
+                last_error = e
+                failed_collections.append(collection)
+                continue
             logger.warning(
                 "hybrid_search: collection=%s 检索失败，尝试降级为纯向量检索: %s",
                 collection,
@@ -347,7 +369,7 @@ def _search_single_collection(
             anns_field="vector",
             search_params={"metric_type": "COSINE", "params": {"ef": 64}},
             limit=top_k,
-            expr=filter_expr,
+            filter=filter_expr,
             output_fields=output_fields,
             timeout=timeout_s,
         )
@@ -373,7 +395,7 @@ def _fallback_dense_search(
         anns_field="vector",
         search_params={"metric_type": "COSINE", "params": {"ef": 64}},
         limit=top_k,
-        expr=filter_expr,
+        filter=filter_expr,
         output_fields=output_fields,
         timeout=timeout_s,
     )
@@ -413,10 +435,15 @@ def _parse_search_results(
                 bm25_score=None,
                 rrf_score=rrf_score,
                 rerank_score=None,
-                entity_tags=entity.get("entity_tags") or [],
-                heading_path=entity.get("heading_path") or [],
+                # PyMilvus 可能返回 protobuf RepeatedScalarContainer，必须在边界转为普通 list，
+                # 否则评估结果写入 PostgreSQL JSONB 时无法序列化。
+                entity_tags=list(entity.get("entity_tags") or []),
+                heading_path=list(entity.get("heading_path") or []),
                 block_type=entity.get("block_type", ""),
                 page_number=entity.get("page_number"),
+                position_index=entity.get("position_index"),
+                parent_chunk_id=entity.get("parent_chunk_id"),
+                is_summary=bool(entity.get("is_summary", False)),
                 metadata=entity.get("metadata") or {},
                 source_collection=collection,
             )

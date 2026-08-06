@@ -19,6 +19,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_stream_writer
 from langgraph.graph import END
 
+from app.agent.context import consume_current_evaluation_fault
 from app.agent.state import AgentState
 from app.core.async_utils import wait_for_named
 from app.tools import get_tool_map
@@ -123,9 +124,24 @@ async def tool_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]
                 name, settings.tool_timeout_s.get("__default__", 15)
             )
 
+            evaluation_fault = consume_current_evaluation_fault()
+
+            async def _invoke_tool(
+                *,
+                fault: str | None = evaluation_fault,
+                timeout: float = tool_timeout,
+                tool_obj=tool,
+                call_args=args,
+            ):
+                if fault == "tool_failure":
+                    raise RuntimeError("评估故障注入：工具执行失败")
+                if fault == "tool_timeout":
+                    await asyncio.sleep(timeout + 1)
+                return await tool_obj.ainvoke(call_args, config=config)
+
             # langchain 工具的标准异步入口
             result = await wait_for_named(
-                tool.ainvoke(args, config=config),
+                _invoke_tool(),
                 timeout_s=tool_timeout,
                 label=f"tool:{name}",
             )
@@ -137,7 +153,7 @@ async def tool_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]
             logger.info("工具执行成功: %s output_len=%d", name, len(content))
             writer({"kind": "tool_end", "tool": name, "output": _truncate(content)})
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # 工具超时：按 AGT-04 错误反思，返回 error ToolMessage 让 LLM 自纠正
             err_content = (
                 f"工具 `{name}` 执行超时（{tool_timeout}s）。"
@@ -152,16 +168,14 @@ async def tool_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]
             # AGT-04: 不静默吞异常，把堆栈反馈给模型
             tb = traceback.format_exc()
             err_content = (
-                f"工具 `{name}` 执行失败：{type(e).__name__}: {e}\n"
-                f"调用参数：{json.dumps(args, ensure_ascii=False)}\n"
-                f"堆栈：\n{tb}\n"
-                f"请检查参数是否正确，必要时调整后重试。"
+                f"工具 `{name}` 执行失败：{type(e).__name__}: {str(e)[:200]}。"
+                "系统已隐藏详细错误信息，请检查请求或稍后重试。"
             )
             logger.error("工具执行异常: %s args=%s\n%s", name, args, tb)
             new_messages.append(
                 ToolMessage(content=err_content, tool_call_id=tc_id, name=name, status="error")
             )
-            writer({"kind": "tool_end", "tool": name, "output": str(e), "error": True})
+            writer({"kind": "tool_end", "tool": name, "output": err_content, "error": True})
 
     return {"messages": new_messages}
 

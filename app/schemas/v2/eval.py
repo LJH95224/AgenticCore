@@ -80,6 +80,9 @@ class EvalDetailItem(BaseModel):
     ground_truth: str
     answer: str = ""
     contexts: list[str] = Field(default_factory=list, description="检索到的 chunk 文本列表")
+    source_citations: list[dict] = Field(
+        default_factory=list, description="本题实际返回的引用元数据"
+    )
     faithfulness: float | None = None
     answer_relevancy: float | None = None
     context_precision: float | None = None
@@ -98,6 +101,7 @@ class EvalDetailResponse(BaseModel):
     question_count: int = 0
     summary: EvalSummary | None = None
     details: list[EvalDetailItem] | None = None
+    raw: dict | None = Field(default=None, description="评估原始结果，供离线复算")
     retrieval_options: dict | None = Field(
         default=None,
         description="评估时使用的检索参数快照（EvalTask.eval_config）",

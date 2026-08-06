@@ -2,8 +2,8 @@
 
 完整链路：
 
-    三层配置合并 → Query 改写（HyDE / multi_query）→ Query NER → 图谱锚定
-        → 混合检索（hybrid + entity_tags 过滤；multi_query 时 RRF 二次融合）
+    三层配置合并 → Query 改写（HyDE / multi_query）→ 混合初召回
+        → 按需 Light-Graph 标签补召回融合 → Reranker/LLM（multi_query 时 RRF 二次融合）
         → build_context → LLM 生成 → parse_citations → 返回响应
 
 支持流式（SSE）和非流式两种模式。先实现非流式。
@@ -19,17 +19,17 @@ import uuid
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db
 from app.agent.context import reset_current_kb_ids, set_current_kb_ids
+from app.api.deps import get_db
 from app.core.async_utils import gather_with_timeout
 from app.core.config import get_settings
-from app.models.knowledge_base import KnowledgeBase
 from app.llm.client import build_completion_kwargs
-from app.observability.tracer import Tracer
+from app.models.knowledge_base import KnowledgeBase
 from app.observability.analytics_writer import write_analytics_snapshot
+from app.observability.tracer import Tracer
 from app.rag.citation import (
-    build_context_with_citation,
     build_citation_system_prompt,
+    build_context_with_citation,
     parse_citations,
 )
 from app.rag.confidence import ConfidenceScore, compute_confidence
@@ -40,6 +40,7 @@ from app.rag.faithfulness import (
     check_faithfulness,
 )
 from app.rag.hybrid_retriever import HybridSearchResult, hybrid_search
+from app.rag.light_graph import merge_light_graph_results, should_trigger_light_graph
 from app.rag.query_ner import anchor_to_graph, extract_query_entities
 from app.rag.query_rewriter import RewriteResult, rewrite_query
 from app.rag.retrieval_config import ResolvedRetrievalOptions, resolve_options
@@ -93,7 +94,7 @@ async def v2_query(
             ),
             timeout=settings.query_total_timeout_s,
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         total_latency_ms = int((time.perf_counter() - start_time) * 1000)
         logger.error(
             "V2 query 整体超时（%.0fs），kb_ids=%s query=%r",
@@ -162,67 +163,128 @@ async def _v2_query_inner(
                 "sub_query_count": len(rewrite_result.sub_queries),
             }
 
-        # ── Step 2: Query NER（HRE-02）──
-        with tracer.step(
-            "query_ner",
-            step_input={"enabled": resolved.enable_graph_rag, "query_len": len(body.query)},
-        ) as ner_step:
-            ner_entities: list[dict] = (
-                await extract_query_entities(body.query) if resolved.enable_graph_rag else []
-            )
-            ner_step.step_output = {"entity_count": len(ner_entities)}
-
-        # ── Step 3: 图谱锚定 ──
-        with tracer.step(
-            "graph_anchor",
-            step_input={"entity_count": len(ner_entities)},
-        ) as anchor_step:
-            kb_ids_str = [str(k) for k in body.kb_ids] if body.kb_ids else None
-            entity_tags: list[str] = (
-                await anchor_to_graph(ner_entities, kb_ids_str) if ner_entities else []
-            )
-            anchor_step.step_output = {"tag_count": len(entity_tags)}
-
-        # ── Step 4: 混合检索（按改写策略分支）──
+        # 向量优先：先做不带图谱硬过滤的初始混合召回。
+        ner_entities: list[dict] = []
+        entity_tags: list[str] = []
         with tracer.step(
             "retrieve",
             step_input={
                 "query_rewrite": resolved.query_rewrite,
                 "top_k": resolved.top_k,
-                "entity_tag_count": len(entity_tags),
+                "entity_tag_count": 0,
                 "bm25_enabled": resolved.bm25_enable,
+                "phase": "initial",
             },
         ) as retrieve_step:
             try:
                 results = await _do_retrieve(
                     body=body,
                     rewrite_result=rewrite_result,
-                    entity_tags=entity_tags,
+                    entity_tags=[],
                     resolved=resolved,
                     settings=settings,
                 )
             except Exception as e:  # noqa: BLE001
-                logger.error("V2 query 检索失败: %s", e, exc_info=True)
+                logger.error("V2 query 初始检索失败: %s", e, exc_info=True)
                 results = []
                 retrieve_step.error_message = f"{type(e).__name__}: {e}"
-            # bm25_enabled 写到 step_output 让 analytics_writer 精确判定 BM25 是否
-            # 真正贡献：只有开关开启且本次有命中才记为 contributed（OBS-03 / B-M-11）。
             retrieve_step.step_output = {
                 "hit_count": len(results),
                 "bm25_enabled": resolved.bm25_enable,
+                "phase": "initial",
             }
 
-            chunks_for_citation = [
-                {
-                    "document_name": (r.metadata or {}).get("filename", r.document_id),
-                    "page_number": r.page_number,
-                    "content": r.content,
-                    "chunk_id": r.chunk_id,
-                    "heading_path": r.heading_path,
-                    "rerank_score": r.score,
-                }
-                for r in results
-            ]
+        graph_enabled = bool(resolved.enable_graph_rag and settings.light_graph_enable)
+        graph_triggered = should_trigger_light_graph(
+            body.query,
+            results,
+            enabled=graph_enabled,
+            trigger_score=settings.light_graph_trigger_score,
+        )
+        with tracer.step(
+            "light_graph_gate",
+            step_input={
+                "enabled": graph_enabled,
+                "initial_hit_count": len(results),
+                "trigger_score": settings.light_graph_trigger_score,
+            },
+        ) as gate_step:
+            gate_step.step_output = {"triggered": graph_triggered}
+
+        if graph_triggered:
+            with tracer.step(
+                "query_ner",
+                step_input={"enabled": True, "query_len": len(body.query)},
+            ) as ner_step:
+                try:
+                    ner_entities = await asyncio.wait_for(
+                        extract_query_entities(body.query),
+                        timeout=settings.light_graph_timeout_s,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("Light-Graph Query NER 失败，回退初始结果: %s", e)
+                    ner_step.error_message = f"{type(e).__name__}: {e}"
+                    ner_entities = []
+                ner_step.step_output = {"entity_count": len(ner_entities)}
+
+            with tracer.step(
+                "graph_anchor",
+                step_input={"entity_count": len(ner_entities)},
+            ) as anchor_step:
+                kb_ids_str = [str(k) for k in body.kb_ids] if body.kb_ids else None
+                try:
+                    limited_entities = ner_entities[: settings.light_graph_max_entities]
+                    if limited_entities:
+                        entity_tags = await asyncio.wait_for(
+                            anchor_to_graph(limited_entities, kb_ids_str),
+                            timeout=settings.light_graph_timeout_s,
+                        )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("Light-Graph 图谱锚定失败，回退初始结果: %s", e)
+                    anchor_step.error_message = f"{type(e).__name__}: {e}"
+                    entity_tags = []
+                anchor_step.step_output = {"tag_count": len(entity_tags)}
+
+            # 图谱标签只做补召回；初始向量结果始终保留。
+            if entity_tags:
+                with tracer.step(
+                    "graph_expand",
+                    step_input={"tag_count": len(entity_tags)},
+                ) as expand_step:
+                    try:
+                        expanded = await asyncio.wait_for(
+                            _do_retrieve(
+                                body=body,
+                                rewrite_result=rewrite_result,
+                                entity_tags=entity_tags,
+                                resolved=resolved,
+                                settings=settings,
+                                top_k=settings.light_graph_expansion_top_k,
+                            ),
+                            timeout=settings.light_graph_timeout_s,
+                        )
+                        results = merge_light_graph_results(
+                            results, expanded, top_k=resolved.top_k
+                        )
+                        expand_step.step_output = {
+                            "expanded_hit_count": len(expanded),
+                            "merged_hit_count": len(results),
+                        }
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("Light-Graph 补召回失败，回退初始结果: %s", e)
+                        expand_step.error_message = f"{type(e).__name__}: {e}"
+
+        chunks_for_citation = [
+            {
+                "document_name": (r.metadata or {}).get("filename", r.document_id),
+                "page_number": r.page_number,
+                "content": r.content,
+                "chunk_id": r.chunk_id,
+                "heading_path": r.heading_path,
+                "rerank_score": r.score,
+            }
+            for r in results
+        ]
 
         if not results:
             # 检索为空兜底：confidence=0 + warning，自检按开关标 disabled/skipped
@@ -390,6 +452,7 @@ async def _do_retrieve(
     entity_tags: list[str],
     resolved: ResolvedRetrievalOptions,
     settings,
+    top_k: int | None = None,
 ) -> list[HybridSearchResult]:
     """按 query_rewrite 策略分支执行检索。
 
@@ -397,26 +460,29 @@ async def _do_retrieve(
     - multi_query：N+1 路并发检索（N 个子查询 + 原 query），RRF 二次融合
     """
     tags_kw = entity_tags or None
+    search_top_k = top_k or resolved.top_k
 
     if resolved.query_rewrite == "multi_query" and rewrite_result.sub_queries:
         queries = list(rewrite_result.sub_queries) + [body.query]
         return await _multi_query_search(
             queries=queries,
-            top_k=resolved.top_k,
+            top_k=search_top_k,
             entity_tags=tags_kw,
             rrf_k=resolved.rrf_k,
             reranker_enable=resolved.reranker_enable,
             similarity_threshold=resolved.similarity_threshold,
+            bm25_enable=resolved.bm25_enable,
         )
 
     # none / hyde / multi_query 但子查询为空（软降级）→ 单路检索
     search_text = rewrite_result.rewritten_text or body.query
     return await hybrid_search(
         query=search_text,
-        top_k=resolved.top_k,
+        top_k=search_top_k,
         entity_tags=tags_kw,
         reranker_enable=resolved.reranker_enable,
         similarity_threshold=resolved.similarity_threshold,
+        bm25_enable=resolved.bm25_enable,
     )
 
 
@@ -428,6 +494,7 @@ async def _multi_query_search(
     rrf_k: int,
     reranker_enable: bool = True,
     similarity_threshold: float | None = None,
+    bm25_enable: bool | None = None,
 ) -> list[HybridSearchResult]:
     """N 路检索结果 RRF 二次融合，按 chunk_id 去重 + rank-based 重算分数。
 
@@ -436,7 +503,8 @@ async def _multi_query_search(
     coros = [
         hybrid_search(query=q, top_k=top_k, entity_tags=entity_tags,
                       reranker_enable=reranker_enable,
-                      similarity_threshold=similarity_threshold)
+                      similarity_threshold=similarity_threshold,
+                      bm25_enable=bm25_enable)
         for q in queries
     ]
     settings = get_settings()
@@ -447,7 +515,7 @@ async def _multi_query_search(
             label="v2_multi_query_search",
             return_exceptions=True,
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.warning("multi_query 整组检索超时（软降级为空结果） queries=%d", len(queries))
         return []
 
@@ -501,6 +569,9 @@ async def _multi_query_search(
                 heading_path=item.heading_path,
                 block_type=item.block_type,
                 page_number=item.page_number,
+                position_index=item.position_index,
+                parent_chunk_id=item.parent_chunk_id,
+                is_summary=item.is_summary,
                 metadata=item.metadata,
                 source_collection=item.source_collection,
             )
@@ -563,7 +634,7 @@ async def generate_answer(
             timeout=hard_timeout,
         )
         return response.choices[0].message.content or ""
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.error("V2 query LLM 生成超时（%.0fs），返回兜底文案", hard_timeout)
         return "抱歉，答案生成超时，请稍后重试。"
     except Exception as e:  # noqa: BLE001

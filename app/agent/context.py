@@ -26,6 +26,11 @@ _current_kb_ids: ContextVar[list[uuid.UUID] | None] = ContextVar(
     "current_kb_ids", default=None
 )
 
+# 仅供开发/评估环境使用的一次性工具故障注入标记。
+_current_evaluation_fault: ContextVar[dict[str, object] | None] = ContextVar(
+    "current_evaluation_fault", default=None
+)
+
 
 def set_current_kb_ids(kb_ids: list[uuid.UUID] | None) -> object:
     """设置本请求的 kb_ids 范围；返回 token 用于后续 reset。"""
@@ -42,8 +47,34 @@ def reset_current_kb_ids(token: object) -> None:
     _current_kb_ids.reset(token)
 
 
+def set_current_evaluation_fault(fault: str | None) -> object:
+    """设置本轮评估故障模式；返回 token 供请求结束时恢复。"""
+    state = None if fault is None else {"mode": fault, "consumed": False}
+    return _current_evaluation_fault.set(state)
+
+
+def consume_current_evaluation_fault() -> str | None:
+    """读取并清除一次性故障模式，避免 Agent 重试时重复注入。"""
+    state = _current_evaluation_fault.get()
+    if not state or state.get("consumed"):
+        return None
+    # ContextVar 在 LangGraph 子任务之间复制的是同一个 dict 引用，
+    # 原地标记可以保证并行工具调用只消费一次注入。
+    state["consumed"] = True
+    mode = state.get("mode")
+    return mode if isinstance(mode, str) else None
+
+
+def reset_current_evaluation_fault(token: object) -> None:
+    """恢复请求进入前的评估故障上下文。"""
+    _current_evaluation_fault.reset(token)
+
+
 __all__ = [
     "set_current_kb_ids",
     "get_current_kb_ids",
     "reset_current_kb_ids",
+    "set_current_evaluation_fault",
+    "consume_current_evaluation_fault",
+    "reset_current_evaluation_fault",
 ]

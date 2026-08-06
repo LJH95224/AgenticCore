@@ -235,6 +235,8 @@ def _parse_docx_structured(path: Path) -> list[StructuredBlock]:
     """DOCX 结构感知解析：直接读取 paragraph.style.name 匹配标题层级。"""
     try:
         from docx import Document
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
     except ImportError as e:
         raise ParseError("解析 docx 需要 python-docx 库") from e
 
@@ -248,60 +250,60 @@ def _parse_docx_structured(path: Path) -> list[StructuredBlock]:
     current_heading_path: list[str] = []
     current_heading_levels: dict[int, str] = {}
 
-    for para in doc.paragraphs:
-        text = para.text.strip()
-        if not text:
+    # 按 DOCX body XML 的真实顺序遍历 paragraph/table，避免把所有表格追加到文末。
+    for child in doc.element.body.iterchildren():
+        if child.tag.endswith("}p"):
+            item = Paragraph(child, doc)
+            text = item.text.strip()
+            if not text:
+                continue
+
+            style_name = (item.style.name or "").lower() if item.style else ""
+            heading_level = _parse_docx_heading_level(style_name)
+
+            if heading_level is not None:
+                for lvl in list(current_heading_levels.keys()):
+                    if lvl >= heading_level:
+                        del current_heading_levels[lvl]
+                current_heading_levels[heading_level] = text
+                current_heading_path = [
+                    current_heading_levels[lvl]
+                    for lvl in sorted(current_heading_levels.keys())
+                ]
+
+                block_type = "heading"
+                heading_path = list(current_heading_path[:-1])
+            else:
+                block_type = "paragraph"
+                heading_path = list(current_heading_path)
+
+            blocks.append(
+                StructuredBlock(
+                    block_id=_make_block_id(),
+                    block_type=block_type,
+                    heading_path=heading_path,
+                    content=text,
+                    page_number=None,
+                    position_index=position,
+                )
+            )
+            position += 1
             continue
 
-        style_name = (para.style.name or "").lower() if para.style else ""
-        heading_level = _parse_docx_heading_level(style_name)
+        if not child.tag.endswith("}tbl"):
+            continue
 
-        if heading_level is not None:
-            # 标题段落
-            for lvl in list(current_heading_levels.keys()):
-                if lvl >= heading_level:
-                    del current_heading_levels[lvl]
-            current_heading_levels[heading_level] = text
-            current_heading_path = [
-                current_heading_levels[lvl]
-                for lvl in sorted(current_heading_levels.keys())
-            ]
-
-            blocks.append(
-                StructuredBlock(
-                    block_id=_make_block_id(),
-                    block_type="heading",
-                    heading_path=list(current_heading_path[:-1]),
-                    content=text,
-                    page_number=None,
-                    position_index=position,
-                )
-            )
-        else:
-            # 普通段落
-            blocks.append(
-                StructuredBlock(
-                    block_id=_make_block_id(),
-                    block_type="paragraph",
-                    heading_path=list(current_heading_path),
-                    content=text,
-                    page_number=None,
-                    position_index=position,
-                )
-            )
-        position += 1
-
-    # 表格处理：每个表格转为 markdown 格式
-    for table in doc.tables:
+        table = Table(child, doc)
         rows_text: list[str] = []
         for row_idx, row in enumerate(table.rows):
             cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
             rows_text.append("| " + " | ".join(cells) + " |")
-            # 第一行后加分隔线（markdown 表格格式）
             if row_idx == 0:
                 rows_text.append("| " + " | ".join("---" for _ in cells) + " |")
 
         table_md = "\n".join(rows_text)
+        if not table_md.strip():
+            continue
         blocks.append(
             StructuredBlock(
                 block_id=_make_block_id(),

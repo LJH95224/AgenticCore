@@ -231,7 +231,7 @@ async def run(args) -> None:
         assert items and items[0].get("id") == file_id
         logger.info(
             "[4] 文件列表暴露 summary_brief=%r ✓",
-            items[0].get("summary_brief", "")[:60],
+            (items[0].get("summary_brief") or "")[:60],
         )
 
         # ──────── 5) 跑 4 类 V2 query 验证不同特性 ────────

@@ -11,6 +11,7 @@
 
 from langchain_core.tools import BaseTool
 
+from app.core.config import get_settings
 from app.kg import query_knowledge_graph
 from app.rag import search_knowledge_base
 from app.tools.weather_parser import mock_weather_parser
@@ -19,21 +20,20 @@ from app.tools.weather_parser import mock_weather_parser
 # 新增工具时：
 #   1. 在 app/tools/ 下新建模块，用 @tool 装饰器定义
 #   2. 在这里 import 并追加到列表
-_REGISTERED_TOOLS: list[BaseTool] = [
-    mock_weather_parser,
-    search_knowledge_base,
-    query_knowledge_graph,
-]
+_REGISTERED_TOOLS: list[BaseTool] = [search_knowledge_base, query_knowledge_graph]
 
 
 def get_tools() -> list[BaseTool]:
     """获取所有已注册工具（用于绑定到 LLM）。"""
-    return list(_REGISTERED_TOOLS)
+    tools = list(_REGISTERED_TOOLS)
+    if get_settings().app_env.lower() in {"development", "test", "evaluation"}:
+        tools.insert(0, mock_weather_parser)
+    return tools
 
 
 def get_tool_map() -> dict[str, BaseTool]:
     """获取 name → BaseTool 的查找表（用于 tool_node 按名称执行）。"""
-    return {t.name: t for t in _REGISTERED_TOOLS}
+    return {t.name: t for t in get_tools()}
 
 
 __all__ = ["get_tools", "get_tool_map"]

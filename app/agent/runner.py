@@ -13,6 +13,7 @@
     4. 把 LangGraph 的流事件翻译为 AgentEvent 序列
 """
 
+import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
@@ -59,6 +60,7 @@ class AgentToolEnd:
 
     tool: str = ""
     output: str | None = None
+    error: bool = False
     kind: Literal["tool_end"] = "tool_end"
 
 
@@ -93,7 +95,7 @@ _SYSTEM_PROMPT = """你是一个具备主动检索能力的智能助手。你有
    - 适用：用户问"X 和 Y 之间的关系"或"X 涉及哪些相关实体"
    - 返回：路径列表，形如 "A → REL → B"
 
-3. **mock_weather_parser(station_id, date)**：mock 气象站数据查询，仅用于测试
+3. **mock_weather_parser(station_id, date)**：开发/评估环境的固定气象测试工具，生产环境不可用
 
 ## 工具使用准则
 
@@ -213,6 +215,7 @@ async def run_stream(
     started_tool_indices: set[int] = set()
     # 缓存每个 index 对应的工具名，在 name 字段首次出现时即可发射 tool_start
     index_to_name: dict[int, str] = {}
+    index_to_args: dict[int, str] = {}
     # 对于一次性返回的完整 AIMessage（无 tool_call_chunks），用 id 去重
     started_tool_call_ids: set[str] = set()
 
@@ -250,13 +253,21 @@ async def run_stream(
                     name_piece = tc_chunk.get("name")
                     if name_piece:
                         index_to_name[idx] = name_piece
+                    args_piece = tc_chunk.get("args")
+                    if isinstance(args_piece, str):
+                        index_to_args[idx] = index_to_args.get(idx, "") + args_piece
+                    elif isinstance(args_piece, dict):
+                        index_to_args[idx] = json.dumps(args_piece, ensure_ascii=False)
                     if idx in started_tool_indices:
                         continue
                     full_name = index_to_name.get(idx)
                     if not full_name:
                         continue
+                    full_args = _parse_tool_args(index_to_args.get(idx, ""))
+                    if full_args is None:
+                        continue
                     started_tool_indices.add(idx)
-                    yield AgentToolStart(tool=full_name, args=None)
+                    yield AgentToolStart(tool=full_name, args=full_args)
             else:
                 # 路径 b：没有 tool_call_chunks，但完整 tool_calls 可能存在
                 for tc in getattr(chunk, "tool_calls", None) or []:
@@ -276,6 +287,7 @@ async def run_stream(
                 yield AgentToolEnd(
                     tool=payload.get("tool", ""),
                     output=payload.get("output"),
+                    error=bool(payload.get("error")),
                 )
 
     final_content = "".join(final_text_parts)
@@ -294,3 +306,14 @@ def _flatten_content(content_parts) -> str:
             if isinstance(t, str):
                 out.append(t)
     return "".join(out)
+
+
+def _parse_tool_args(raw: str) -> dict | None:
+    """仅在参数 JSON 已完整闭合时返回字典，避免把半截参数发给前端。"""
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None

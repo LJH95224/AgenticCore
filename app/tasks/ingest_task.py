@@ -112,6 +112,18 @@ def _truncate_utf8(s: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _prepare_chunk_content(content: str) -> str:
+    """统一限制向量输入和 Milvus 存储文本的字节长度。"""
+    prepared = _truncate_utf8(content, _MAX_CONTENT_BYTES)
+    if prepared != content:
+        logger.warning(
+            "chunk 内容超过 Milvus VARCHAR 限制，已在 Embedding 前截断 bytes=%d max=%d",
+            len(content.encode("utf-8")),
+            _MAX_CONTENT_BYTES,
+        )
+    return prepared
+
+
 # ──────────────── 工具函数 ────────────────
 
 
@@ -448,7 +460,7 @@ async def _step_embed(chunks: list[StructuredChunk]) -> list[list[float]]:
     vectors: list[list[float]] = []
     for i in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
         batch = chunks[i : i + EMBEDDING_BATCH_SIZE]
-        texts = [c.content for c in batch]
+        texts = [_prepare_chunk_content(c.content) for c in batch]
         batch_vecs = await aembed_texts(texts)
         vectors.extend(batch_vecs)
     return vectors
@@ -502,8 +514,8 @@ def _step_milvus_write_v2(
                 if len(entity_tags) >= _MAX_ENTITY_TAGS_PER_CHUNK:
                     break
 
-        # content 截断
-        content = _truncate_utf8(chunk.content, _MAX_CONTENT_BYTES)
+        # 与 Embedding 使用同一份受限内容，避免向量和存储文本不一致。
+        content = _prepare_chunk_content(chunk.content)
 
         # heading_path 截断（每个元素按 UTF-8 字节截断）
         heading_path = [
@@ -523,6 +535,7 @@ def _step_milvus_write_v2(
                     "mime_type": file_record.mime_type,
                     "chunk_index": chunk.index,
                     "ingested_at": _utc_now_iso(),
+                    "content_truncated": content != chunk.content,
                 },
                 "kb_id": str(kb.id),
                 # 新增字段

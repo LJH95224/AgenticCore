@@ -1052,6 +1052,42 @@ class TestSimilarityThresholdOverride:
         # hybrid_search 应该收到 similarity_threshold=0.1
         assert captured_kwargs.get("similarity_threshold") == 0.1
 
+    @pytest.mark.asyncio
+    async def test_eval_runner_passes_bm25_false_to_initial_and_graph_search(self):
+        """评估初召回与图谱补召回必须共用解析后的 BM25 开关。"""
+        from app.rag.eval_runner import run_single_query_for_eval
+        from app.rag.hybrid_retriever import HybridSearchResult
+
+        captured_kwargs = []
+
+        async def _capture_hybrid_search(**kwargs):
+            captured_kwargs.append(kwargs)
+            return [HybridSearchResult(chunk_id=1, content="c", score=0.1)]
+
+        with patch("app.rag.eval_runner.hybrid_search", new=_capture_hybrid_search), \
+             patch("app.rag.eval_runner.generate_answer",
+                   new=AsyncMock(return_value="answer")), \
+             patch("app.rag.eval_runner.rewrite_query",
+                   new=AsyncMock(side_effect=lambda q, s: __import__(
+                       "app.rag.query_rewriter", fromlist=["RewriteResult"]
+                   ).RewriteResult())), \
+             patch("app.rag.eval_runner.should_trigger_light_graph", return_value=True), \
+             patch("app.rag.eval_runner.extract_query_entities",
+                   new=AsyncMock(return_value=[{"name": "台风", "type": "EVENT"}])), \
+             patch("app.rag.eval_runner.anchor_to_graph",
+                   new=AsyncMock(return_value=["台风"])):
+            mock_db = AsyncMock()
+            mock_db.get = AsyncMock(return_value=None)
+            await run_single_query_for_eval(
+                query="q",
+                kb_ids=[uuid.uuid4()],
+                options={"bm25_enable": False},
+                db=mock_db,
+            )
+
+        assert len(captured_kwargs) == 2
+        assert all(kwargs["bm25_enable"] is False for kwargs in captured_kwargs)
+
     def test_reranker_uses_override_threshold(self):
         """SiliconFlowReranker 构造时传 similarity_threshold → 覆盖 settings 值。"""
         from app.rag.reranker import SiliconFlowReranker

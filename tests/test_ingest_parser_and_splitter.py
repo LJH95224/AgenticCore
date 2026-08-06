@@ -20,7 +20,6 @@ from app.ingest.parser import (
 )
 from app.ingest.splitter import Chunk, split_text
 
-
 # ──────────────── fixture：临时生成测试文件 ────────────────
 
 
@@ -243,6 +242,45 @@ def test_parse_docx_extracts_paragraphs_and_tables(docx_file):
     # 表格内容（cell 文本）
     assert "表头-1" in text
     assert "数据-B" in text
+
+
+def test_parse_docx_structured_preserves_paragraph_table_order_and_heading_context(tmp_path):
+    """DOCX 表格应保留与段落的原始顺序，并继承当前位置的标题路径。"""
+    from docx import Document
+
+    doc = Document()
+    doc.add_heading("第一章", level=1)
+    doc.add_paragraph("第一章正文")
+    first_table = doc.add_table(rows=2, cols=1)
+    first_table.cell(0, 0).text = "第一章表头"
+    first_table.cell(1, 0).text = "第一章数据"
+    doc.add_heading("第二章", level=1)
+    second_table = doc.add_table(rows=2, cols=1)
+    second_table.cell(0, 0).text = "第二章表头"
+    second_table.cell(1, 0).text = "第二章数据"
+    doc.add_paragraph("第二章正文")
+
+    path = tmp_path / "ordered.docx"
+    doc.save(str(path))
+
+    from app.ingest.parser import parse_document_structured
+
+    blocks = parse_document_structured(path)
+    contents = [block.content for block in blocks]
+    first_table_index = next(
+        index for index, content in enumerate(contents) if "第一章表头" in content
+    )
+    second_table_index = next(
+        index for index, content in enumerate(contents) if "第二章表头" in content
+    )
+    assert contents.index("第一章正文") < first_table_index
+    assert first_table_index < second_table_index
+    assert second_table_index < contents.index("第二章正文")
+
+    first_table_block = next(block for block in blocks if "第一章表头" in block.content)
+    second_table_block = next(block for block in blocks if "第二章表头" in block.content)
+    assert first_table_block.heading_path == ["第一章"]
+    assert second_table_block.heading_path == ["第二章"]
 
 
 def test_parse_pdf_extracts_all_text_pages(pdf_file):

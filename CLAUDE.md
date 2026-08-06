@@ -12,14 +12,16 @@ AgenticCore 是一个面向「问答 + 检索 + 工具调用」场景的智能�
 |--------|------|---------|
 | **ReAct Agent** | LangGraph 编排：`call_model → tools → call_model` 循环；流式 SSE 输出 | [app/agent/](app/agent/) |
 | **混合 RAG** | Milvus 向量 + BM25 稀疏向量 + RRF 融合 + 在线 Reranker | [app/rag/](app/rag/) |
-| **知识图谱增强检索** | Neo4j 存储文档-实体共现；Query NER → 实体锚定 → 相关文档增强召回。当前不抽取实体间业务语义关系，不等同完整 KG 多跳推理 | [app/kg/](app/kg/) |
+| **知识图谱增强检索** | 向量/BM25 初召回后按需触发 Light-Graph：Query NER → 一跳实体锚定 → 标签补召回。当前不抽取实体间业务语义关系，不等同完整 KG 多跳推理 | [app/kg/](app/kg/) |
 | **IDP 文档管道** | 解析 → 切分 → 表格描述 → 段落摘要 → 双层索引 → 文档元数据抽取 | [app/ingest/](app/ingest/) |
-| **统一查询 `/v2/query`** | Query 改写（HyDE / multi_query） + NER + 图谱锚定 + 混合检索 + LLM 生成 + 答案自检 + Citation 解析 | [app/api/v2/endpoints/query.py](app/api/v2/endpoints/query.py) |
+| **统一查询 `/v2/query`** | Query 改写（HyDE / multi_query） + 向量/BM25 初召回 + 按需 Light-Graph 补召回 + LLM 生成 + 答案自检 + Citation 解析 | [app/api/v2/endpoints/query.py](app/api/v2/endpoints/query.py) |
 | **会话与消息** | PostgreSQL 持久化 + SES-09 上下文窗口截断 + 异步标题/摘要 | [app/services/chat_service.py](app/services/chat_service.py)、[app/tasks/session_task.py](app/tasks/session_task.py) |
 | **文件上传与入库** | 异步 Celery 管道：上传 → 解析切分 → embed → 写 Milvus + Neo4j | [app/tasks/ingest_task.py](app/tasks/ingest_task.py) |
 | **可观测性** | 每次 `/v2/query` 写 `agent_traces`；OBS-03 聚合统计 | [app/observability/](app/observability/) |
 | **RAGAS 评估** | 离线评估集运行 + ragas 打分 | [app/rag/eval_runner.py](app/rag/eval_runner.py)、[app/api/v2/endpoints/evaluations.py](app/api/v2/endpoints/evaluations.py) |
 | **回收 / 补偿** | 卡死 processing 文件回收、KB 删除外存清理补偿 | [app/tasks/reaper_task.py](app/tasks/reaper_task.py)、[app/tasks/cleanup_reaper_task.py](app/tasks/cleanup_reaper_task.py) |
+
+后期阶段任务、风险状态、评估指标和发布门槛统一见 [项目后期路线图与执行计划](docs/项目后期路线图与执行计划.md)；归档专家评估版仅用于追溯历史结论。
 
 ---
 
@@ -81,6 +83,7 @@ data/                      # 示例 / 评估数据
 - **生产 / 正式部署**：走 `alembic upgrade head`（详见 [alembic/](alembic/)）
 - **启动期兜底**：[app/main.py](app/main.py) 的 `_create_all_with_retry` + `_ensure_v2_compat_columns` 提供开发态 / 旧库自动补列；**新增 PG 列必须同步登记到 `_V2_COMPAT_COLUMNS`**（见 [tests/test_v2_t0.py](tests/test_v2_t0.py) 验收）
 - 写新 schema 变更：`alembic revision --autogenerate -m "<desc>"`
+- PostgreSQL 开发、FastAPI、Celery、Alembic 统一使用 `agenticcore`；生产 schema 为 `public`，测试使用同库的 `agenticcore_test`。连接必须同时设置 `search_path` 与 SQLAlchemy `schema_translate_map`，否则 `Base.metadata.drop_all/create_all` 可能误操作 `public`。
 
 ### 4.3 配置原则
 - 所有可变配置**显式声明**在 [app/core/config.py](app/core/config.py) 的 `Settings` 中，**禁止散落的 `os.getenv`**
@@ -198,7 +201,7 @@ alembic revision --autogenerate -m "add foo column"   # 生成新迁移
 - **写入**：[app/kg/writer.py](app/kg/writer.py)
 - **工具**：[app/kg/tool.py](app/kg/tool.py) → `query_knowledge_graph`
 
-当前 Graph RAG 的图谱主干是 Document 与 Entity 的共现关系，查询链路通过 NER 实体锚定增强文档召回；尚未抽取实体之间的业务语义关系（如因果、隶属、依赖），因此不要把它描述为完整知识图谱多跳推理能力。
+当前 Graph RAG 的图谱主干是 Document 与 Entity 的共现关系，查询链路采用向量优先、关系型问题或低置信度时才触发 NER/Neo4j 的 Light-Graph 补召回；尚未抽取实体之间的业务语义关系（如因果、隶属、依赖），因此不要把它描述为完整知识图谱多跳推理能力。图谱标签只用于补召回融合，不能替换初始向量结果。
 
 ### 6.5 异步任务（Celery）
 - **入口**：[app/tasks/celery_app.py](app/tasks/celery_app.py)

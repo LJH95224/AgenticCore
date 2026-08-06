@@ -250,6 +250,7 @@ def _row_to_detail(row: EvalTask) -> EvalDetailResponse:
         question_count=row.question_count,
         summary=_extract_summary(row),
         details=_extract_details(row),
+        raw=row.eval_result if isinstance(row.eval_result, dict) else None,
         retrieval_options=(row.eval_config or {}).get("retrieval_options"),
         error_message=row.error_message,
         created_at=row.created_at,

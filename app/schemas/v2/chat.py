@@ -5,7 +5,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-
 # ──────────────── 请求模型 ────────────────
 
 
@@ -21,6 +20,10 @@ class ChatRequest(BaseModel):
     kb_ids: list[uuid.UUID] | None = Field(
         None,
         description="可选，指定本轮对话使用的知识库列表；不传则使用默认行为",
+    )
+    # 仅开发/评估环境接受，生产环境会拒绝该字段，避免外部请求任意制造故障。
+    evaluation_fault: Literal["tool_failure", "tool_timeout"] | None = Field(
+        None, description="评估专用的一次性工具故障注入模式"
     )
 
 
@@ -64,6 +67,7 @@ class ToolEndEvent(BaseModel):
     type: Literal["tool_end"] = "tool_end"
     tool: str = Field(..., description="工具名称")
     output: str | None = Field(None, description="工具输出摘要")
+    error: bool = Field(False, description="工具是否以可恢复错误结束")
 
 
 class DoneEvent(BaseModel):
@@ -73,5 +77,14 @@ class DoneEvent(BaseModel):
     type: Literal["done"] = "done"
 
 
+class ErrorEvent(BaseModel):
+    """流式执行失败事件：握手完成后也必须以完整 SSE 事件结束。"""
+
+    event: Literal["message"] = "message"
+    type: Literal["error"] = "error"
+    code: int = Field(50000, description="稳定业务错误码，不包含内部异常细节")
+    message: str = Field("Agent 执行失败，请稍后重试", description="脱敏错误摘要")
+
+
 # 联合类型：所有可能下行的 SSE 事件
-SSEEvent = TextEvent | ToolStartEvent | ToolEndEvent | DoneEvent
+SSEEvent = TextEvent | ToolStartEvent | ToolEndEvent | DoneEvent | ErrorEvent

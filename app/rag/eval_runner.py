@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Any
@@ -22,6 +23,7 @@ from app.core.config import get_settings
 from app.models.knowledge_base import KnowledgeBase
 from app.rag.citation import build_context_with_citation
 from app.rag.hybrid_retriever import hybrid_search
+from app.rag.light_graph import merge_light_graph_results, should_trigger_light_graph
 from app.rag.query_ner import anchor_to_graph, extract_query_entities
 from app.rag.query_rewriter import rewrite_query
 from app.rag.retrieval_config import resolve_options
@@ -96,37 +98,65 @@ async def run_single_query_for_eval(
 
             rewrite_result = RewriteResult(strategy="none", rewritten_text=query, sub_queries=[])
 
-        # ── Query NER + 图谱锚定（HRE-02）──
-        entity_tags: list[str] = []
-        if resolved.enable_graph_rag:
-            try:
-                ner_entities = await extract_query_entities(query)
-                if ner_entities:
-                    kb_ids_str = [str(k) for k in kb_ids] if kb_ids else None
-                    entity_tags = await anchor_to_graph(ner_entities, kb_ids_str)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("eval_runner: NER/anchor 软失败 → 忽略 err=%s", e)
-
-        # ── 混合检索 ──
+        # ── 向量优先的初始混合检索 ──
         # multi_query 路径不在评估期启用（多路 LLM 改写每题烧 2~4 次 token，性价比差）；
         # 强制 single 路径以 rewritten_text 或原 query 跑
         search_text = rewrite_result.rewritten_text or query
+        entity_tags: list[str] = []
         try:
             results = await hybrid_search(
                 query=search_text,
                 top_k=resolved.top_k,
-                entity_tags=entity_tags or None,
+                entity_tags=None,
                 reranker_enable=resolved.reranker_enable,
                 similarity_threshold=resolved.similarity_threshold,
+                bm25_enable=resolved.bm25_enable,
             )
         except Exception as e:  # noqa: BLE001
-            logger.error("eval_runner: hybrid_search 失败 query=%r err=%s", query[:60], e)
+            logger.error("eval_runner: 初始检索失败 query=%r err=%s", query[:60], e)
             return {
                 "answer": "（生成失败：检索失败）",
                 "contexts": [],
                 "source_citations": [],
                 "error": f"hybrid_search: {type(e).__name__}: {e}",
             }
+
+        # 图谱增强是可选补召回；失败时保留上面的初始向量结果。
+        if should_trigger_light_graph(
+            query,
+            results,
+            enabled=resolved.enable_graph_rag and settings.light_graph_enable,
+            trigger_score=settings.light_graph_trigger_score,
+        ):
+            try:
+                ner_entities = await asyncio.wait_for(
+                    extract_query_entities(query),
+                    timeout=settings.light_graph_timeout_s,
+                )
+                limited_entities = ner_entities[: settings.light_graph_max_entities]
+                if limited_entities:
+                    kb_ids_str = [str(k) for k in kb_ids] if kb_ids else None
+                    entity_tags = await asyncio.wait_for(
+                        anchor_to_graph(limited_entities, kb_ids_str),
+                        timeout=settings.light_graph_timeout_s,
+                    )
+                if entity_tags:
+                    expanded = await asyncio.wait_for(
+                        hybrid_search(
+                            query=search_text,
+                            top_k=settings.light_graph_expansion_top_k,
+                            entity_tags=entity_tags,
+                            reranker_enable=resolved.reranker_enable,
+                            similarity_threshold=resolved.similarity_threshold,
+                            bm25_enable=resolved.bm25_enable,
+                        ),
+                        timeout=settings.light_graph_timeout_s,
+                    )
+                    results = merge_light_graph_results(
+                        results, expanded, top_k=resolved.top_k
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("eval_runner: Light-Graph 失败，回退初始结果 err=%s", e)
 
         # 检索为空：直接跳过 LLM，answer 标"无相关内容"，让 ragas 给低分
         if not results:

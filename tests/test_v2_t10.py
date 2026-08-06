@@ -259,6 +259,17 @@ class TestRetrieveEndpoint:
         assert "retrieve" in step_types
 
     @pytest.mark.asyncio
+    async def test_retrieve_passes_explicit_bm25_false(self, _patch_hybrid_search):
+        """请求显式关闭 BM25 时必须透传给检索器。"""
+        from app.api.v2.endpoints.retrieve import v2_retrieve
+        from app.schemas.v2.retrieve import RetrieveRequest
+
+        body = RetrieveRequest(query="台风", enable_bm25=False)
+        await v2_retrieve(body=body, db=MagicMock())
+
+        assert _patch_hybrid_search.await_args_list[0].kwargs["bm25_enable"] is False
+
+    @pytest.mark.asyncio
     async def test_retrieve_no_kb_ids(self, _patch_hybrid_search):
         """kb_ids 为 None 时也能检索（走默认 collection）。"""
         from app.api.v2.endpoints.retrieve import v2_retrieve

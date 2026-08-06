@@ -120,6 +120,33 @@ async def test_runner_emits_tool_start_when_name_arrives_in_later_chunk():
     assert starts[0].tool == "mock_weather_parser"
 
 
+@pytest.mark.asyncio
+async def test_runner_accumulates_split_tool_arguments_before_emitting_start():
+    """工具参数跨多个 tool_call_chunks 时应合并为完整 JSON 参数。"""
+    chunks = [
+        AIMessageChunk(
+            content="",
+            tool_call_chunks=[
+                {"name": "mock_weather_parser", "args": '{"station_id":', "id": "call_args", "index": 0}
+            ],
+        ),
+        AIMessageChunk(
+            content="",
+            tool_call_chunks=[
+                {"name": None, "args": '"54511","date":"2026-06-09"}', "id": None, "index": 0}
+            ],
+        ),
+    ]
+    fake = _FakeGraph([("messages", (chunk, {})) for chunk in chunks])
+
+    with patch("app.agent.runner.get_compiled_graph", return_value=fake):
+        out = [e async for e in run_stream(uuid.uuid4(), "天气如何？")]
+
+    starts = [e for e in out if isinstance(e, AgentToolStart)]
+    assert len(starts) == 1
+    assert starts[0].args == {"station_id": "54511", "date": "2026-06-09"}
+
+
 
     """custom mode 中的 tool_end 应翻译为 AgentToolEnd。"""
     events = [

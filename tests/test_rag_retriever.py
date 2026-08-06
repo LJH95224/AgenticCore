@@ -364,6 +364,36 @@ def test_search_single_collection_passes_timeout_to_pymilvus(monkeypatch):
     )
     assert captured["search_kwargs"].get("timeout") == 5.0
 
+
+def test_parse_search_results_preserves_dual_layer_metadata():
+    """检索结果应保留父 chunk、摘要标记和原文位置，供后续上下文扩展。"""
+    from app.rag.hybrid_retriever import _parse_search_results
+
+    results = _parse_search_results(
+        [
+            [
+                {
+                    "distance": 0.8,
+                    "entity": {
+                        "chunk_id": 101,
+                        "content": "细粒度内容",
+                        "document_id": "doc-1",
+                        "parent_chunk_id": "202",
+                        "is_summary": False,
+                        "position_index": 7,
+                    },
+                }
+            ]
+        ],
+        "kb_demo",
+        score_kind="rrf",
+    )
+
+    assert len(results) == 1
+    assert results[0].parent_chunk_id == "202"
+    assert results[0].is_summary is False
+    assert results[0].position_index == 7
+
 @pytest.mark.asyncio
 async def test_hybrid_search_passes_milvus_timeout_through_to_thread(monkeypatch):
     """R-32: hybrid_search 主函数把 milvus_search_timeout_s 透传到 _search_single_collection。"""
@@ -403,6 +433,52 @@ async def test_hybrid_search_passes_milvus_timeout_through_to_thread(monkeypatch
     await hybrid_retriever.hybrid_search(query="台风", top_k=5, reranker_enable=False)
 
     assert captured.get("timeout_s") == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bm25_enable", "expected"),
+    [(False, False), (None, True)],
+)
+async def test_hybrid_search_uses_runtime_bm25_override(
+    monkeypatch, bm25_enable, expected
+):
+    """显式开关优先于全局配置，None 时仍回退全局配置。"""
+    from app.rag import hybrid_retriever
+
+    captured = {}
+
+    async def _fake_to_thread(func, **kwargs):
+        captured["bm25_enable"] = kwargs["bm25_enable"]
+        return []
+
+    async def _fake_embed(texts):
+        return [[0.1] * 4 for _ in texts]
+
+    fake_client = type("C", (), {"has_collection": lambda self, c: True})()
+    fake_settings = type(
+        "S",
+        (),
+        {
+            "milvus_search_timeout_s": 5.0,
+            "bm25_enable": True,
+            "rrf_k": 60,
+            "milvus_collection": "knowledge_chunks",
+        },
+    )()
+    monkeypatch.setattr(hybrid_retriever.asyncio, "to_thread", _fake_to_thread)
+    monkeypatch.setattr(hybrid_retriever, "aembed_texts", _fake_embed)
+    monkeypatch.setattr(hybrid_retriever, "get_milvus_client", lambda: fake_client)
+    monkeypatch.setattr(hybrid_retriever, "get_settings", lambda: fake_settings)
+
+    await hybrid_retriever.hybrid_search(
+        query="台风",
+        top_k=5,
+        reranker_enable=False,
+        bm25_enable=bm25_enable,
+    )
+
+    assert captured["bm25_enable"] is expected
 
 def test_fallback_dense_search_passes_timeout_to_pymilvus(monkeypatch):
     """R-32: _fallback_dense_search 必须把 timeout 传给 PyMilvus search。"""

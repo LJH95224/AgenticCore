@@ -179,6 +179,7 @@ async def _run_evaluation_main(eval_task_id_str: str) -> dict[str, Any]:
                 "ground_truth": ground_truth,
                 "answer": "",
                 "contexts": [],
+                "source_citations": [],
                 "error": None,
             }
 
@@ -195,6 +196,7 @@ async def _run_evaluation_main(eval_task_id_str: str) -> dict[str, Any]:
                     )
                 sample["answer"] = rag_result.get("answer", "") or ""
                 sample["contexts"] = rag_result.get("contexts") or []
+                sample["source_citations"] = rag_result.get("source_citations") or []
                 if rag_result.get("error"):
                     sample["error"] = rag_result["error"]
             except asyncio.TimeoutError:

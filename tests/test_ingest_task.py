@@ -88,6 +88,36 @@ def test_make_chunk_id_is_positive_int64():
         assert cid < 2**63
 
 
+@pytest.mark.asyncio
+async def test_step_embed_uses_the_same_bounded_content_as_milvus(monkeypatch):
+    """超长 chunk 的向量输入必须与 Milvus 最终存储文本一致。"""
+    captured: list[str] = []
+
+    async def fake_embed(texts):
+        captured.extend(texts)
+        return [[0.1, 0.2]]
+
+    monkeypatch.setattr(ingest_task, "aembed_texts", fake_embed)
+    content = "中文内容" * 20_000
+    chunk = StructuredChunk(
+        chunk_id="chunk-1",
+        index=0,
+        content=content,
+        heading_path=[],
+        block_type="table",
+        page_number=None,
+        position_index=0,
+        parent_chunk_id=None,
+        is_summary=False,
+    )
+
+    vectors = await ingest_task._step_embed([chunk])
+
+    assert vectors == [[0.1, 0.2]]
+    assert captured == [ingest_task._prepare_chunk_content(content)]
+    assert len(captured[0].encode("utf-8")) <= ingest_task._MAX_CONTENT_BYTES
+
+
 # ──────────────── _main 七步管道 ────────────────
 
 

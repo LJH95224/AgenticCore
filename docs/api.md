@@ -265,6 +265,7 @@ Celery 不可达 → `503` + `code=50300`。
 | `control` | `tool_start` | 工具开始执行，含 `tool` / `args` |
 | `control` | `tool_end` | 工具执行结束，含 `tool` / `output` |
 | `message` | `done` | 流结束标志 |
+| `message` | `error` | 流式执行失败，含稳定 `code` 和脱敏 `message` |
 
 **SSE 报文示例**：
 
@@ -284,6 +285,8 @@ data: {"event":"control","type":"tool_end","tool":"search_knowledge_base","outpu
 event: message
 data: {"event":"message","type":"done"}
 ```
+
+服务端在 SSE 握手后发生异常时会发送 `error` 事件并完整结束流；不会回传模型、密钥或堆栈细节。
 
 **错误**：会话不存在 → `404` + `{"code": 40400, ...}`（在 SSE 握手前以 JSON 形式返回）。
 
@@ -456,8 +459,8 @@ while (true) {
 完整链路（参见 [CLAUDE.md §1 表格](../CLAUDE.md)）：
 
 ```
-三层配置合并 → Query 改写（HyDE / multi_query） → Query NER → 图谱锚定
-  → 混合检索（hybrid + entity_tags 过滤；multi_query 时 RRF 二次融合）
+三层配置合并 → Query 改写（HyDE / multi_query） → 混合初召回（向量 + BM25）
+  → 按需 Query NER / Light-Graph 标签补召回融合 → Reranker → 生成（multi_query 时 RRF 二次融合）
   → build_context → LLM 生成 → parse_citations → 答案自检 → 置信度评分
 ```
 
@@ -778,6 +781,9 @@ OBS-03 聚合统计接口；从 `query_analytics` 快照表单次 SQL 聚合所�
       "ground_truth": "...",
       "answer": "...",
       "contexts": ["...chunk1...", "...chunk2..."],
+      "source_citations": [       // 实际引用元数据，供 Recall/Citation Correctness 复算
+        {"document_name": "运行手册.md", "chunk_id": 12, "content": "..."}
+      ],
       "faithfulness": 0.9,
       "answer_relevancy": 0.92,
       "context_precision": 0.8,
@@ -785,6 +791,7 @@ OBS-03 聚合统计接口；从 `query_analytics` 快照表单次 SQL 聚合所�
       "error": null
     }
   ],
+  "raw": { /* 包含 samples 的原始评估结果，供离线复算；未知 token/成本不填 0 */ },
   "retrieval_options": { /* 评估时的检索参数快照 */ },
   "error_message": null,
   "created_at": "2026-06-24T03:21:00Z",

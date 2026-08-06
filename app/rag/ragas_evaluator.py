@@ -53,7 +53,32 @@ def _compute_overall(metrics: dict[str, float | None]) -> float | None:
 def _build_evaluator_llm(model: str, api_key: str | None, api_base: str | None):
     """构造 ragas 用的 evaluator LLM（LiteLLM 兼容协议走 ChatOpenAI）。"""
     from langchain_openai import ChatOpenAI
-    from ragas.llms import LangchainLLMWrapper
+    # RAGAS 0.4 将 ragas.llms.LangchainLLMWrapper 改为弃用代理对象，
+    # 必须从 base 导入实际基类才能扩展单 completion 兼容逻辑。
+    from ragas.llms.base import LangchainLLMWrapper
+
+    class _SingleCompletionWrapper(LangchainLLMWrapper):
+        """兼容仅支持 n=1 的 OpenAI 兼容端点。"""
+
+        @staticmethod
+        def _expand(result, n: int):
+            if n > 1 and result.generations:
+                result.generations = [list(result.generations[0]) * n]
+            return result
+
+        def generate_text(self, prompt, n=1, temperature=0.01, stop=None, callbacks=None):
+            # RAGAS 部分指标会请求 n=3；端点只接受 n=1 时只发一次真实请求。
+            result = super().generate_text(
+                prompt, n=1, temperature=temperature, stop=stop, callbacks=callbacks
+            )
+            return self._expand(result, n)
+
+        async def agenerate_text(self, prompt, n=1, temperature=0.01, stop=None, callbacks=None):
+            # 异步路径同样固定为单 completion，避免批量评估触发 n 参数错误和重试风暴。
+            result = await super().agenerate_text(
+                prompt, n=1, temperature=temperature, stop=stop, callbacks=callbacks
+            )
+            return self._expand(result, n)
 
     # 厂商前缀对 LangChain ChatOpenAI 不需要（与 litellm 不同）；剥掉模型名前缀
     raw_model = model.split("/", 1)[1] if "/" in model else model
@@ -64,13 +89,14 @@ def _build_evaluator_llm(model: str, api_key: str | None, api_base: str | None):
         base_url=api_base or None,
         temperature=0.0,  # 评估期追求确定性
     )
-    return LangchainLLMWrapper(chat)
+    return _SingleCompletionWrapper(chat)
 
 
 def _build_evaluator_embeddings(model: str, api_key: str | None, api_base: str | None):
     """构造 ragas 用的 embeddings（answer_relevancy/context_precision 必需）。"""
     from langchain_openai import OpenAIEmbeddings
-    from ragas.embeddings import LangchainEmbeddingsWrapper
+    # 同上，避免 RAGAS 0.4 的弃用代理对象被当作可调用 wrapper。
+    from ragas.embeddings.base import LangchainEmbeddingsWrapper
 
     raw_model = model.split("/", 1)[1] if "/" in model else model
 
@@ -129,6 +155,7 @@ async def evaluate_with_ragas(
             "ground_truth": s.get("ground_truth", ""),
             "answer": s.get("answer", ""),
             "contexts": s.get("contexts") or [],
+            "source_citations": s.get("source_citations") or [],
             "faithfulness": None,
             "answer_relevancy": None,
             "context_precision": None,
@@ -256,6 +283,7 @@ async def evaluate_with_ragas(
                 "ground_truth": s.get("ground_truth", ""),
                 "answer": s.get("answer", ""),
                 "contexts": s.get("contexts") or [],
+                "source_citations": s.get("source_citations") or [],
                 **metric_values,
                 "error": s.get("error"),
             }

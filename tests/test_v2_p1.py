@@ -392,6 +392,46 @@ class TestV2QueryE2E:
     """
 
     @pytest.mark.asyncio
+    async def test_multi_query_merge_preserves_dual_layer_metadata(self, monkeypatch):
+        """多查询 RRF 重建结果时不能丢失父子 chunk 元数据。"""
+        from app.api.v2.endpoints import query as query_endpoint
+        from app.rag.hybrid_retriever import HybridSearchResult
+
+        item = HybridSearchResult(
+            chunk_id=101,
+            content="细粒度内容",
+            document_id="doc-1",
+            score=0.8,
+            position_index=7,
+            parent_chunk_id="202",
+            is_summary=False,
+        )
+
+        async def fake_gather(*args, **kwargs):
+            for coro in args[0]:
+                coro.close()
+            return [[item]]
+
+        monkeypatch.setattr(query_endpoint, "gather_with_timeout", fake_gather)
+        monkeypatch.setattr(
+            query_endpoint,
+            "get_settings",
+            lambda: type("Settings", (), {"query_total_timeout_s": 30.0})(),
+        )
+
+        results = await query_endpoint._multi_query_search(
+            queries=["问题"],
+            top_k=5,
+            entity_tags=None,
+            rrf_k=60,
+            reranker_enable=False,
+        )
+
+        assert results[0].position_index == 7
+        assert results[0].parent_chunk_id == "202"
+        assert results[0].is_summary is False
+
+    @pytest.mark.asyncio
     async def test_full_pipeline_with_citations(self):
         """完整链路：检索 → 构建 context → LLM 生成 [1][2] → 解析为 source_citations。"""
         from app.api.v2.endpoints.query import v2_query

@@ -13,9 +13,9 @@
 
 - **🤖 ReAct Agent**：基于 LangGraph 的 `call_model → tools → call_model` 循环，原生支持 SSE 流式输出
 - **🔍 混合 RAG**：Milvus 向量召回 + BM25 稀疏检索 + RRF 融合 + 在线 Reranker（SiliconFlow / Cohere 兼容）
-- **🧠 知识图谱增强检索**：Neo4j 存储文档-实体共现；Query NER → 实体锚定 → 相关文档增强召回。当前不做实体间语义关系抽取，不能等同于完整知识图谱多跳推理
+- **🧠 知识图谱增强检索**：向量/BM25 初召回后按需触发 Light-Graph，执行 Query NER → 一跳实体锚定 → 标签补召回。当前不做实体间语义关系抽取，不能等同于完整知识图谱多跳推理
 - **📑 IDP 文档管道**：解析 → 智能切分 → 表格描述 → 段落摘要 → 双层索引 → 文档元数据自动抽取
-- **🛡️ 统一查询接口** `/api/v2/query`：Query 改写（HyDE / multi_query）+ NER + 图谱锚定 + 混合检索 + LLM 生成 + 答案自检 + Citation 解析，端到端硬超时保护
+- **🛡️ 统一查询接口** `/api/v2/query`：Query 改写 + 向量/BM25 初召回 + 按需 Light-Graph 补召回 + LLM 生成 + 答案自检 + Citation 解析，端到端硬超时保护
 - **💬 会话管理**：PostgreSQL 持久化 + 上下文窗口截断 + 异步标题 / 摘要生成（Celery）
 - **📊 可观测性**：每次 `/v2/query` 自动写 `agent_traces`，支持聚合统计 API
 - **📏 RAGAS 评估**：离线评估集运行 + ragas 多维度打分（faithfulness / answer_relevancy / context_precision / recall）
@@ -100,8 +100,12 @@ APP_NAME=TyAgent
 APP_DEBUG=true
 CORS_ALLOW_ORIGINS=http://localhost:3000,http://127.0.0.1:5173
 
-# --- PostgreSQL（默认对接 docker-compose 起的本地 PG） ---
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/tyagent_test
+# --- PostgreSQL（开发/FastAPI/Celery/Alembic 统一使用 agenticcore） ---
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agenticcore
+DATABASE_SCHEMA=public
+# --- 测试仍使用 agenticcore，但隔离到独立 schema ---
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agenticcore
+TEST_DATABASE_SCHEMA=agenticcore_test
 
 # --- LLM 网关（LiteLLM；模型名必须带厂商前缀） ---
 LITELLM_MODEL=deepseek/deepseek-v4-flash
@@ -321,6 +325,8 @@ alembic revision --autogenerate -m "add foo column"       # 生成新迁移
 ---
 
 ## 🛣️ Roadmap
+
+详细执行路线、风险状态、评估指标和验收门槛统一维护在 [项目后期路线图与执行计划](docs/项目后期路线图与执行计划.md)。
 
 - [ ] 多租户用户体系（替换当前的 `RAG_DEFAULT_ROLE=ALL` 基线）
 - [ ] `/api/v2/query` 的 SSE 流式响应

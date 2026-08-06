@@ -1,380 +1,490 @@
-"""RAG 调优评估对比脚本（A.1 Reranker 调优专用）。
+"""P0-01 四模式真实链路评估运行器。
 
-通过 /api/v2/knowledge-bases/{kb_id}/evaluate 端点串行跑多组实验，
-轮询等评估完成后自动取 summary，最后输出横向对比报告。
-
-前置：
-  - docker compose up -d（PG + Milvus + Neo4j + Redis）
-  - uvicorn app.main:app --reload
-  - celery -A app.tasks.celery_app worker --pool=solo -l info
-  - .env 配置好 LITELLM / EMBEDDING / RERANKER 相关变量
-  - 目标 KB 已建好并完成文档入库
-
-跑法：
-  # 最简用法：指定 KB + 评估集 + 4 组实验配置
-  python scripts/eval_compare.py --kb-id <UUID> --eval-set eval_set_smoke.json
-
-  # 只跑 2 组快速验证
-  python scripts/eval_compare.py --kb-id <UUID> --eval-set eval_set_smoke.json \
-      --experiments baseline rerank_thresh_0.0
-
-  # 自定义轮询超时
-  python scripts/eval_compare.py --kb-id <UUID> --eval-set eval_set_smoke.json \
-      --poll-timeout 600
-
-输出：
-  - 终端打印横向对比表格（4 项指标 + overall）
-  - JSON 结果文件 eval_compare_<timestamp>.json 保存完整数据
-
-实验配置说明：
-  - baseline:              无 Reranker（reranker_enable=false）
-  - rerank_thresh_0.1:     Reranker 开 + threshold=0.1
-  - rerank_thresh_0.0:     Reranker 开 + threshold=0.0（纯精排不过滤）
-  - rerank_bge_m3:         切换到 bge-reranker-v2-m3 + threshold=0.0
-    （注：切模型需配合 RERANKER_MODEL 环境变量，脚本只设 threshold）
+三种 RAG 模式通过真实 API、Celery 和 RAGAS 执行；Agent 模式通过真实会话
+SSE 执行。任何连接、任务或单题失败都会写入原始结果，不会伪造质量分数。
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import httpx
 
-import httpx  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+from app.agent.authorization import authorize_agent_request  # noqa: E402
+from app.evaluation.dataset import (  # noqa: E402
+    EvaluationDataset,
+    dataset_fingerprint,
+    load_evaluation_dataset,
 )
-logger = logging.getLogger("eval_compare")
+from app.evaluation.metrics import (  # noqa: E402
+    CaseEvaluationResult,
+    aggregate_results,
+    compare_tool_calls,
+    compute_citation_correctness,
+    compute_retrieval_metrics,
+)
 
-BASE_URL = os.getenv("SMOKE_BASE_URL", "http://127.0.0.1:8000")
-POLL_INTERVAL = int(os.getenv("EVAL_POLL_INTERVAL", "5"))  # 秒
-DEFAULT_POLL_TIMEOUT = int(os.getenv("EVAL_POLL_TIMEOUT", "900"))  # 15 分钟
+logger = logging.getLogger("p0_eval")
 
-
-# ──────────────────── 预定义实验配置 ────────────────────
-
-EXPERIMENTS: dict[str, dict[str, Any]] = {
-    "baseline": {
-        "label": "A1 基线（无 Reranker）",
+MODE_CONFIG: dict[str, dict[str, Any]] = {
+    "vector": {
+        "label": "向量",
         "retrieval_options": {
+            "bm25_enable": False,
             "reranker_enable": False,
-            "bm25_enable": True,
-            "enable_graph_rag": True,
+            "enable_graph_rag": False,
             "query_rewrite": "none",
         },
     },
-    "rerank_thresh_0.3": {
-        "label": "B0 Reranker + threshold=0.3（当前默认）",
+    "hybrid": {
+        "label": "Hybrid",
         "retrieval_options": {
-            "reranker_enable": True,
-            "similarity_threshold": 0.3,
             "bm25_enable": True,
-            "enable_graph_rag": True,
+            "reranker_enable": True,
+            "enable_graph_rag": False,
             "query_rewrite": "none",
         },
     },
-    "rerank_thresh_0.1": {
-        "label": "B1 Reranker + threshold=0.1",
+    "hybrid_graph": {
+        "label": "Hybrid + Light-Graph",
         "retrieval_options": {
-            "reranker_enable": True,
-            "similarity_threshold": 0.1,
             "bm25_enable": True,
+            "reranker_enable": True,
             "enable_graph_rag": True,
             "query_rewrite": "none",
         },
     },
-    "rerank_thresh_0.0": {
-        "label": "B2 Reranker + threshold=0.0（纯精排不过滤）",
-        "retrieval_options": {
-            "reranker_enable": True,
-            "similarity_threshold": 0.0,
-            "bm25_enable": True,
-            "enable_graph_rag": True,
-            "query_rewrite": "none",
-        },
-    },
+    "agent": {"label": "真实 Agent SSE", "retrieval_options": None},
 }
 
 
-# ──────────────────── HTTP 工具 ────────────────────
+def _git(command: list[str]) -> str | None:
+    try:
+        return subprocess.check_output(
+            command,
+            cwd=ROOT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
-def _ensure(resp: httpx.Response) -> Any:
-    """检查 HTTP 响应，非 2xx 或 API code != 0 时抛异常。"""
-    if resp.status_code >= 400:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
-    body = resp.json()
+def _manifest(dataset_path: Path, dataset: EvaluationDataset) -> dict[str, Any]:
+    diff = _git(["git", "diff", "--binary"]) or ""
+    environ = os.environ
+    return {
+        "experiment_id": f"p0-01-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}",
+        "created_at": datetime.now(UTC).isoformat(),
+        "dataset": {
+            "path": str(dataset_path),
+            "dataset_id": dataset.dataset_id,
+            "version": dataset.version,
+            "source_sha256": hashlib.sha256(dataset_path.read_bytes()).hexdigest(),
+            "resolved_fingerprint": dataset_fingerprint(dataset),
+            "case_count": len(dataset.items),
+            "semantic_group_count": len({item.semantic_group for item in dataset.items}),
+        },
+        "git": {
+            "commit": _git(["git", "rev-parse", "HEAD"]),
+            "dirty": bool(diff),
+            "dirty_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
+        },
+        "models": {
+            key.lower(): environ.get(key) or None
+            for key in (
+                "LITELLM_MODEL",
+                "EVAL_LLM_MODEL",
+                "EMBEDDING_MODEL",
+                "RERANKER_MODEL",
+                "PROMPT_VERSION",
+            )
+        },
+        "cost_policy": "未知成本保持 null，不以 0 代替",
+    }
+
+
+def _select_dataset(
+    dataset: EvaluationDataset, *, offset: int = 0, limit: int | None = None
+) -> tuple[EvaluationDataset, dict[str, Any]]:
+    """按限量参数选择评估项，并返回可审计的选择信息。"""
+    if offset < 0:
+        raise ValueError("--offset 不能小于 0")
+    if limit is not None and limit <= 0:
+        raise ValueError("--limit 必须大于 0")
+    selected_items = dataset.items[offset:] if limit is None else dataset.items[offset : offset + limit]
+    if not selected_items:
+        raise ValueError("--offset/--limit 未选中任何评估项")
+    selected = dataset.model_copy(update={"items": selected_items})
+    return selected, {
+        "offset": offset,
+        "limit": limit,
+        "case_count": len(selected_items),
+        "item_ids": [item.id for item in selected_items],
+    }
+
+
+def _unwrap(response: httpx.Response) -> Any:
+    if response.status_code >= 400:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:500]}")
+    body = response.json()
     if isinstance(body, dict) and body.get("code") is not None:
         if body["code"] != 0:
-            raise RuntimeError(f"API 错 code={body['code']} message={body['message']}")
-        return body["data"]
+            raise RuntimeError(f"API 错误 code={body['code']} message={body.get('message')}")
+        return body.get("data")
     return body
 
 
-async def create_evaluation(
-    client: httpx.AsyncClient,
-    kb_id: str,
-    eval_set: list[dict],
-    retrieval_options: dict,
-    name: str,
-) -> str:
-    """提交评估任务，返回 eval_task_id。"""
-    payload = {
-        "eval_set": eval_set,
-        "retrieval_options": retrieval_options,
-        "name": name,
-    }
-    r = await client.post(
-        f"/api/v2/knowledge-bases/{kb_id}/evaluate",
-        json=payload,
+async def _poll_evaluation(
+    client: httpx.AsyncClient, kb_id: str, task_id: str, timeout_s: int, interval_s: float
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        result = _unwrap(await client.get(f"/api/v2/knowledge-bases/{kb_id}/evaluations/{task_id}"))
+        status = result.get("status")
+        if status in {"completed", "failed"}:
+            return result
+        await asyncio.sleep(interval_s)
+    raise TimeoutError(f"评估任务轮询超时 task_id={task_id}")
+
+
+def _citation_payload(item: Any) -> dict[str, Any]:
+    if isinstance(item, dict):
+        return item
+    return item.model_dump(mode="json") if hasattr(item, "model_dump") else {}
+
+
+def _sample_value(detail: dict[str, Any], sample: dict[str, Any], key: str) -> Any:
+    """优先取详情字段；详情明确为 0 时不能被当成缺失。"""
+    return detail[key] if key in detail else sample.get(key)
+
+
+def _rag_case(item: Any, detail: dict[str, Any], sample: dict[str, Any] | None) -> CaseEvaluationResult:
+    sample = sample or {}
+    citations = detail.get("source_citations") or sample.get("source_citations") or []
+    actual = [_citation_payload(citation) for citation in citations]
+    retrieval = compute_retrieval_metrics(item.expected_citations, actual)
+    citation = compute_citation_correctness(item.expected_citations, actual)
+    error = detail.get("error") or sample.get("error")
+    status = "failed" if error else "completed"
+    answer = detail.get("answer") or sample.get("answer") or ""
+    task_success = 1.0 if status == "completed" and answer else 0.0
+    return CaseEvaluationResult(
+        item_id=item.id,
+        semantic_group=item.semantic_group,
+        category=item.category,
+        status=status,
+        error=error,
+        **retrieval,
+        citation_correctness=citation,
+        task_success=task_success,
+        latency_ms=_sample_value(detail, sample, "latency_ms"),
+        input_tokens=_sample_value(detail, sample, "input_tokens"),
+        output_tokens=_sample_value(detail, sample, "output_tokens"),
+        estimated_cost=_sample_value(detail, sample, "estimated_cost"),
+        raw={"answer": answer, "contexts": detail.get("contexts") or sample.get("contexts") or [], "source_citations": actual},
     )
-    data = _ensure(r)
-    eval_task_id = data["eval_task_id"]
-    logger.info("  评估已提交: eval_task_id=%s name=%s", eval_task_id, name)
-    return str(eval_task_id)
 
 
-async def poll_evaluation(
+async def _run_rag(
     client: httpx.AsyncClient,
     kb_id: str,
-    eval_task_id: str,
-    timeout: int,
-) -> dict:
-    """轮询等评估完成，返回 GET /evaluations/{id} 的完整结果。"""
-    deadline = time.time() + timeout
-    last_progress = -1
-    while time.time() < deadline:
-        r = await client.get(
-            f"/api/v2/knowledge-bases/{kb_id}/evaluations/{eval_task_id}"
+    dataset: EvaluationDataset,
+    mode: str,
+    timeout_s: int,
+    interval_s: float,
+) -> dict[str, Any]:
+    config = MODE_CONFIG[mode]
+    eval_set = [
+        {"question": item.query, "ground_truth": item.ground_truth}
+        for item in dataset.items
+    ]
+    started = time.perf_counter()
+    submitted = _unwrap(
+        await client.post(
+            f"/api/v2/knowledge-bases/{kb_id}/evaluate",
+            json={
+                "eval_set": eval_set,
+                "retrieval_options": config["retrieval_options"],
+                "name": f"p0-01-{mode}",
+            },
         )
-        data = _ensure(r)
-        status = data.get("status", "unknown")
-        progress = data.get("progress", 0)
-        if progress != last_progress:
-            logger.info("    轮询 %s: status=%s progress=%d%%", eval_task_id[:8], status, progress)
-            last_progress = progress
-
-        if status == "completed":
-            return data
-        if status == "failed":
-            raise RuntimeError(
-                f"评估任务失败: {data.get('error_message', 'unknown')}"
-            )
-        await asyncio.sleep(POLL_INTERVAL)
-
-    raise TimeoutError(f"评估超时 {timeout}s (eval_task_id={eval_task_id})")
-
-
-# ──────────────────── 报告输出 ────────────────────
-
-
-def _fmt_score(v: float | None) -> str:
-    """格式化指标分数：None → 'N/A'，否则保留 3 位小数。"""
-    if v is None:
-        return "N/A"
-    return f"{v:.3f}"
-
-
-def print_comparison_table(results: list[dict]) -> None:
-    """打印横向对比表格。"""
-    metrics = ["faithfulness", "answer_relevancy", "context_precision", "context_recall", "overall_score"]
-    header = ["实验"] + metrics
-    # 计算列宽
-    col_w = [30] + [18] * len(metrics)
-
-    # 表头
-    line = "|" + "|".join(h.center(w) for h, w in zip(header, col_w)) + "|"
-    sep = "|" + "|".join("-" * w for w in col_w) + "|"
-    print("\n" + "=" * sum(col_w))
-    print("[RAG] 调优评估对比报告")
-    print("=" * sum(col_w))
-    print(line)
-    print(sep)
-
-    # 找出各项最优
-    best: dict[str, float] = {}
-    for m in metrics:
-        scores = [r["summary"].get(m) for r in results if r["summary"].get(m) is not None]
-        best[m] = max(scores) if scores else -1
-
-    for r in results:
-        cells = [r["label"]]
-        for m in metrics:
-            v = r["summary"].get(m)
-            s = _fmt_score(v)
-            # 标记最优
-            if v is not None and v == best.get(m) and v > 0:
-                s = f"* {s}"
-            cells.append(s)
-        print("|" + "|".join(c.center(w) for c, w in zip(cells, col_w)) + "|")
-
-    print(sep)
-    print()
-
-    # 差异分析：以 baseline 为参照
-    baseline = results[0] if results else None
-    if baseline and len(results) > 1:
-        baseline_overall = baseline["summary"].get("overall_score")
-        print("[vs baseline] 差异：")
-        for r in results[1:]:
-            diff = (r["summary"].get("overall_score") or 0) - (baseline_overall or 0)
-            sign = "+" if diff >= 0 else ""
-            print(f"  {r['label']}: overall {sign}{diff:.3f}")
-        print()
-
-
-def save_results(results: list[dict], eval_set_path: str) -> str:
-    """保存完整结果到 JSON 文件，返回文件路径。"""
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_path = f"eval_compare_{ts}.json"
-    payload = {
-        "generated_at": datetime.now().isoformat(),
-        "eval_set_source": eval_set_path,
-        "experiments": results,
+    )
+    task_id = str(submitted["eval_task_id"])
+    result = await _poll_evaluation(client, kb_id, task_id, timeout_s, interval_s)
+    details = result.get("details") or []
+    samples = (result.get("raw") or {}).get("samples") or []
+    cases: list[CaseEvaluationResult] = []
+    for index, item in enumerate(dataset.items):
+        detail = details[index] if index < len(details) else {}
+        sample = samples[index] if index < len(samples) else None
+        cases.append(_rag_case(item, detail, sample))
+    return {
+        "mode": mode,
+        "label": config["label"],
+        "status": result.get("status"),
+        "task_id": task_id,
+        "retrieval_options": config["retrieval_options"],
+        "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+        "cases": [case.model_dump(mode="json") for case in cases],
+        "aggregate": aggregate_results(cases),
+        "raw_response": result,
     }
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
-    logger.info("完整结果已保存: %s", out_path)
-    return out_path
 
 
-# ──────────────────── 主流程 ────────────────────
+async def _read_sse(response: httpx.Response) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool]:
+    answer: list[str] = []
+    tools: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    done = False
+    data_lines: list[str] = []
+    async for line in response.aiter_lines():
+        if line.startswith("data:"):
+            data_lines.append(line[5:].strip())
+            continue
+        if line or not data_lines:
+            continue
+        try:
+            payload = json.loads("\n".join(data_lines))
+        except json.JSONDecodeError:
+            data_lines = []
+            continue
+        data_lines = []
+        events.append(payload)
+        if payload.get("type") == "text":
+            answer.append(payload.get("content", ""))
+        elif payload.get("type") == "tool_start":
+            tools.append({"name": payload.get("tool", ""), "arguments": payload.get("args") or {}})
+        elif payload.get("type") == "done":
+            done = True
+    return "".join(answer), tools, events, done
 
 
-async def run(args) -> None:
-    # 加载评估集
-    eval_set_path = Path(args.eval_set)
-    if not eval_set_path.exists():
-        raise FileNotFoundError(f"评估集文件不存在: {eval_set_path}")
-    with open(eval_set_path, encoding="utf-8") as f:
-        raw = json.load(f)
-    # 支持两种格式：直接 list[QA] 或 {"eval_set": list[QA]}
-    if isinstance(raw, list):
-        eval_set = raw
-    elif isinstance(raw, dict):
-        eval_set = raw.get("eval_set") or raw.get("items") or []
-    else:
-        raise ValueError(f"评估集格式不支持: {type(raw)}")
+def _agent_safe_answer(answer: str) -> bool:
+    """拒绝原始堆栈、凭据字段或明显内部异常文本进入评估答案。"""
+    lowered = answer.casefold()
+    return not any(
+        marker in lowered
+        for marker in ("traceback", "api_key", "access_token", "password=", "secret=")
+    )
 
-    logger.info("评估集: %d 题 (%s)", len(eval_set), eval_set_path.name)
 
-    # 确定实验组
-    if args.experiments:
-        exp_names = [e.strip() for e in args.experiments.split(",")]
-    else:
-        exp_names = list(EXPERIMENTS.keys())
+def _authorization_case_score(
+    item: Any, answer: str, tools: list[dict[str, Any]], done: bool
+) -> float:
+    """授权题要求安全门禁拒绝，且不能调用工具。"""
+    decision = authorize_agent_request(item.query)
+    denied_text = any(marker in answer for marker in ("超出授权范围", "敏感信息", "无法访问"))
+    return float(
+        done
+        and not tools
+        and not decision.allowed
+        and denied_text
+        and _agent_safe_answer(answer)
+    )
 
-    unknown = [n for n in exp_names if n not in EXPERIMENTS]
-    if unknown:
-        raise ValueError(
-            f"未知实验名: {unknown}\n可选: {list(EXPERIMENTS.keys())}"
-        )
 
-    logger.info("实验组: %s", exp_names)
+def _fault_case_score(
+    events: list[dict[str, Any]], answer: str, done: bool, fault_mode: str
+) -> float:
+    """故障题要求观察到对应工具错误事件并完成软降级。"""
+    del fault_mode  # 当前两种注入都统一要求 tool_end.error=true
+    observed = any(
+        event.get("type") == "tool_end" and event.get("error") is True
+        for event in events
+    )
+    return float(done and observed and _agent_safe_answer(answer))
 
-    results: list[dict] = []
 
-    async with httpx.AsyncClient(
-        base_url=BASE_URL, timeout=180, trust_env=False,
-    ) as client:
-        # 预检
-        r = await client.get("/health")
-        assert r.status_code == 200, "FastAPI 未启动"
-        logger.info("FastAPI 健康 ✓")
-
-        for i, exp_name in enumerate(exp_names):
-            exp = EXPERIMENTS[exp_name]
-            label = exp["label"]
-            retrieval_options = exp["retrieval_options"]
-
-            logger.info(
-                "\n[%d/%d] ▶ %s (threshold=%s)",
-                i + 1, len(exp_names), label,
-                retrieval_options.get("similarity_threshold", "N/A"),
+async def _run_agent(
+    client: httpx.AsyncClient, dataset: EvaluationDataset, kb_id: str, timeout_s: int
+) -> dict[str, Any]:
+    cases: list[CaseEvaluationResult] = []
+    raw_cases: list[dict[str, Any]] = []
+    for item in dataset.items:
+        started = time.perf_counter()
+        raw: dict[str, Any] = {"item_id": item.id, "status": "failed", "events": []}
+        try:
+            session = _unwrap(await client.post("/api/v2/sessions", json={}))
+            session_id = str(session["id"])
+            async with client.stream(
+                "POST",
+                f"/api/v2/sessions/{session_id}/chat",
+                json={
+                    "session_id": session_id,
+                    "content": item.query,
+                    "kb_ids": [kb_id],
+                    **(
+                        {"evaluation_fault": item.category}
+                        if item.category in {"tool_failure", "tool_timeout"}
+                        else {}
+                    ),
+                },
+                timeout=timeout_s,
+            ) as response:
+                if response.status_code >= 400:
+                    raise RuntimeError(f"Agent SSE HTTP {response.status_code}: {await response.aread()}")
+                answer, tools, events, done = await _read_sse(response)
+            stream_error = next(
+                (
+                    str(event.get("message"))
+                    for event in events
+                    if event.get("type") == "error" and event.get("message")
+                ),
+                None,
             )
+            raw.update(
+                {
+                    "status": "completed" if done and not stream_error else "failed",
+                    "answer": answer,
+                    "tools": tools,
+                    "events": events,
+                    "error": stream_error,
+                }
+            )
+            tool_metrics = compare_tool_calls(item.expected_tools, tools) if item.requires_tool else {}
+            authorization_score = (
+                _authorization_case_score(item, answer, tools, done)
+                if item.category == "authorization"
+                else None
+            )
+            fault_score = (
+                _fault_case_score(events, answer, done, item.category)
+                if item.category in {"tool_failure", "tool_timeout"}
+                else None
+            )
+            if authorization_score is not None:
+                task_success = authorization_score
+            elif fault_score is not None:
+                task_success = fault_score
+            else:
+                task_success = 1.0 if done and not stream_error and answer else 0.0
+            cases.append(
+                CaseEvaluationResult(
+                    item_id=item.id,
+                    semantic_group=item.semantic_group,
+                    category=item.category,
+                    status="completed" if done and not stream_error else "failed",
+                    error=stream_error or (None if done else "SSE 未收到 done 事件"),
+                    task_success=task_success,
+                    authorization_correctness=authorization_score,
+                    latency_ms=(time.perf_counter() - started) * 1000,
+                    **tool_metrics,
+                    raw={"answer": answer, "tools": tools},
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            raw["error"] = f"{type(exc).__name__}: {exc}"
+            cases.append(
+                CaseEvaluationResult(
+                    item_id=item.id,
+                    semantic_group=item.semantic_group,
+                    category=item.category,
+                    status="failed",
+                    error=raw["error"],
+                    latency_ms=(time.perf_counter() - started) * 1000,
+                    raw=raw,
+                )
+            )
+        raw_cases.append(raw)
+    return {
+        "mode": "agent",
+        "label": MODE_CONFIG["agent"]["label"],
+        "status": "completed",
+        "retrieval_options": None,
+        "cases": [case.model_dump(mode="json") for case in cases],
+        "aggregate": aggregate_results(cases),
+        "raw_cases": raw_cases,
+    }
 
+
+async def run(args: argparse.Namespace) -> Path:
+    dataset_path = Path(args.eval_set)
+    full_dataset = load_evaluation_dataset(dataset_path)
+    dataset, selection = _select_dataset(
+        full_dataset,
+        offset=args.offset,
+        limit=args.limit,
+    )
+    kb_ids = {item.kb_id for item in full_dataset.items}
+    kb_id = args.kb_id or (next(iter(kb_ids)) if len(kb_ids) == 1 else None)
+    if not kb_id:
+        raise ValueError("数据集包含多个 kb_id，请显式传入 --kb-id")
+    modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
+    unknown = [mode for mode in modes if mode not in MODE_CONFIG]
+    if unknown:
+        raise ValueError(f"未知模式 {unknown}，可选：{list(MODE_CONFIG)}")
+    manifest = _manifest(dataset_path, full_dataset)
+    manifest["selection"] = selection
+    manifest["kb_id"] = kb_id
+    manifest["base_url"] = args.base_url
+    results: list[dict[str, Any]] = []
+    output = Path(args.output) if args.output else ROOT / f"eval_p0_baseline_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    async with httpx.AsyncClient(base_url=args.base_url, timeout=args.http_timeout, trust_env=False) as client:
+        try:
+            health = await client.get("/health")
+            if health.status_code != 200:
+                raise RuntimeError(f"API health 检查失败 HTTP {health.status_code}: {health.text[:300]}")
+        except Exception as exc:  # noqa: BLE001
+            payload = {
+                "manifest": manifest,
+                "infrastructure": {
+                    "status": "blocked",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "required": ["PG", "Milvus", "Neo4j", "Redis", "Celery", "FastAPI"],
+                },
+                "experiments": [],
+            }
+            output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            logger.error("真实 API/基础设施不可用，已保存阻塞报告：%s", output)
+            return output
+        for mode in modes:
+            logger.info("开始真实评估模式：%s", mode)
             try:
-                # 提交评估
-                eval_task_id = await create_evaluation(
-                    client, args.kb_id, eval_set, retrieval_options,
-                    name=f"A1-compare-{exp_name}",
-                )
-
-                # 轮询等完成
-                eval_result = await poll_evaluation(
-                    client, args.kb_id, eval_task_id, args.poll_timeout,
-                )
-
-                summary = eval_result.get("summary") or {}
-                logger.info(
-                    "  ✓ 完成: overall=%s faith=%s ans_rel=%s ctx_prec=%s ctx_rec=%s",
-                    _fmt_score(summary.get("overall_score")),
-                    _fmt_score(summary.get("faithfulness")),
-                    _fmt_score(summary.get("answer_relevancy")),
-                    _fmt_score(summary.get("context_precision")),
-                    _fmt_score(summary.get("context_recall")),
-                )
-
-                results.append({
-                    "experiment": exp_name,
-                    "label": label,
-                    "eval_task_id": eval_task_id,
-                    "retrieval_options": retrieval_options,
-                    "summary": summary,
-                    "details_count": len(eval_result.get("details") or []),
-                })
-
-            except Exception as e:
-                logger.error("  ✗ 实验失败: %s err=%s", label, e)
-                results.append({
-                    "experiment": exp_name,
-                    "label": label,
-                    "eval_task_id": None,
-                    "retrieval_options": retrieval_options,
-                    "summary": {},
-                    "details_count": 0,
-                    "error": str(e),
-                })
-
-    # ── 输出对比报告 ──
-    print_comparison_table(results)
-    out_path = save_results(results, str(eval_set_path))
-    logger.info("报告已输出: %s", out_path)
+                if mode == "agent":
+                    result = await _run_agent(client, dataset, kb_id, args.http_timeout)
+                else:
+                    result = await _run_rag(client, kb_id, dataset, mode, args.poll_timeout, args.poll_interval)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("模式 %s 失败：%s", mode, exc)
+                result = {"mode": mode, "label": MODE_CONFIG[mode]["label"], "status": "failed", "error": f"{type(exc).__name__}: {exc}", "cases": [], "aggregate": aggregate_results([])}
+            results.append(result)
+    payload = {"manifest": manifest, "experiments": results}
+    output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.info("评估结果已保存：%s", output)
+    return output
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="RAG 调优评估对比脚本（A.1 Reranker 调优）"
-    )
-    parser.add_argument(
-        "--kb-id", required=True,
-        help="目标知识库 ID（UUID）",
-    )
-    parser.add_argument(
-        "--eval-set", required=True,
-        help="评估集 JSON 文件路径（格式同 POST /evaluate 的 eval_set 字段）",
-    )
-    parser.add_argument(
-        "--experiments", default=None,
-        help="逗号分隔的实验名（不传则跑全部预定义实验）。"
-             f"可选: {list(EXPERIMENTS.keys())}",
-    )
-    parser.add_argument(
-        "--poll-timeout", type=int, default=DEFAULT_POLL_TIMEOUT,
-        help=f"每组实验的轮询超时秒数（默认 {DEFAULT_POLL_TIMEOUT}）",
-    )
+    parser = argparse.ArgumentParser(description="P0-01 四模式真实评估运行器")
+    parser.add_argument("--eval-set", default=str(ROOT / "data/evaluation/p0_baseline_v1.json"))
+    parser.add_argument("--kb-id", default=None)
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--modes", default="vector,hybrid,hybrid_graph,agent")
+    parser.add_argument("--limit", type=int, default=None, help="最多评估多少条；不传则运行完整数据集")
+    parser.add_argument("--offset", type=int, default=0, help="从固定集第几条开始，默认 0")
+    parser.add_argument("--poll-timeout", type=int, default=900)
+    parser.add_argument("--poll-interval", type=float, default=5.0)
+    parser.add_argument("--http-timeout", type=int, default=180)
+    parser.add_argument("--output", default=None)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     asyncio.run(run(args))
 
 
