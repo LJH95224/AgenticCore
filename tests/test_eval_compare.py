@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 import scripts.eval_compare as runner
@@ -46,6 +50,47 @@ def test_dataset_selection_rejects_empty_or_invalid_ranges() -> None:
         runner._select_dataset(dataset, limit=0)
     with pytest.raises(ValueError, match="未选中"):
         runner._select_dataset(dataset, offset=999)
+
+
+def test_manifest_records_effective_models_and_relative_dataset_path(monkeypatch) -> None:
+    dataset = _dataset()
+    settings = SimpleNamespace(
+        litellm_model="deepseek/deepseek-v4-flash",
+        eval_llm_model=None,
+        embedding_model="openai/Qwen/Qwen3-Embedding-8B",
+        reranker_model=None,
+    )
+    monkeypatch.setattr(runner, "get_settings", lambda: settings)
+
+    manifest = runner._manifest(
+        runner.ROOT / "data" / "evaluation" / "p0_baseline_v1.json",
+        dataset,
+    )
+
+    assert manifest["dataset"]["path"] == "data/evaluation/p0_baseline_v1.json"
+    assert manifest["models"] == {
+        "litellm_model": "deepseek/deepseek-v4-flash",
+        "eval_llm_model": "deepseek/deepseek-v4-flash",
+        "embedding_model": "openai/Qwen/Qwen3-Embedding-8B",
+        "reranker_model": "BAAI/bge-reranker-v2-m3",
+        "prompt_version": None,
+    }
+
+
+def test_runtime_environment_loads_project_dotenv_for_dataset_placeholders(monkeypatch) -> None:
+    expected_kb_id = "00000000-0000-0000-0000-000000000002"
+
+    def fake_load_dotenv(path: Path, *, override: bool) -> None:
+        assert path == runner.ROOT / ".env"
+        assert override is False
+        monkeypatch.setenv("P0_EVAL_KB_ID", expected_kb_id)
+
+    monkeypatch.delenv("P0_EVAL_KB_ID", raising=False)
+    monkeypatch.setattr(runner, "load_dotenv", fake_load_dotenv)
+
+    runner._load_runtime_environment()
+
+    assert os.environ["P0_EVAL_KB_ID"] == expected_kb_id
 
 
 def test_rag_case_preserves_zero_usage_and_citation() -> None:

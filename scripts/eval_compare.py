@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import subprocess
 import sys
 import time
@@ -20,11 +19,13 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.agent.authorization import authorize_agent_request  # noqa: E402
+from app.core.config import get_settings  # noqa: E402
 from app.evaluation.dataset import (  # noqa: E402
     EvaluationDataset,
     dataset_fingerprint,
@@ -39,6 +40,8 @@ from app.evaluation.metrics import (  # noqa: E402
 )
 
 logger = logging.getLogger("p0_eval")
+
+_DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
 
 MODE_CONFIG: dict[str, dict[str, Any]] = {
     "vector": {
@@ -86,14 +89,28 @@ def _git(command: list[str]) -> str | None:
         return None
 
 
+def _load_runtime_environment() -> None:
+    """加载项目 .env，供评估集占位符和 Settings 读取。"""
+    load_dotenv(ROOT / ".env", override=False)
+
+
+def _relative_dataset_path(dataset_path: Path) -> str:
+    """将仓库内评估集路径规范化为跨机器可复现的 POSIX 相对路径。"""
+    resolved_path = dataset_path.resolve()
+    try:
+        return resolved_path.relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return dataset_path.as_posix()
+
+
 def _manifest(dataset_path: Path, dataset: EvaluationDataset) -> dict[str, Any]:
     diff = _git(["git", "diff", "--binary"]) or ""
-    environ = os.environ
+    settings = get_settings()
     return {
         "experiment_id": f"p0-01-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}",
         "created_at": datetime.now(UTC).isoformat(),
         "dataset": {
-            "path": str(dataset_path),
+            "path": _relative_dataset_path(dataset_path),
             "dataset_id": dataset.dataset_id,
             "version": dataset.version,
             "source_sha256": hashlib.sha256(dataset_path.read_bytes()).hexdigest(),
@@ -107,14 +124,11 @@ def _manifest(dataset_path: Path, dataset: EvaluationDataset) -> dict[str, Any]:
             "dirty_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
         },
         "models": {
-            key.lower(): environ.get(key) or None
-            for key in (
-                "LITELLM_MODEL",
-                "EVAL_LLM_MODEL",
-                "EMBEDDING_MODEL",
-                "RERANKER_MODEL",
-                "PROMPT_VERSION",
-            )
+            "litellm_model": settings.litellm_model,
+            "eval_llm_model": settings.eval_llm_model or settings.litellm_model,
+            "embedding_model": settings.embedding_model,
+            "reranker_model": settings.reranker_model or _DEFAULT_RERANKER_MODEL,
+            "prompt_version": None,
         },
         "cost_policy": "未知成本保持 null，不以 0 代替",
     }
@@ -416,6 +430,7 @@ async def _run_agent(
 
 async def run(args: argparse.Namespace) -> Path:
     dataset_path = Path(args.eval_set)
+    _load_runtime_environment()
     full_dataset = load_evaluation_dataset(dataset_path)
     dataset, selection = _select_dataset(
         full_dataset,
