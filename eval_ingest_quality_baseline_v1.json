@@ -1,0 +1,119 @@
+{
+  "baseline_version": "ingest_quality_baseline_v1",
+  "created_at": "2026-08-06T10:51:00.065164+00:00",
+  "manifest_path": "data/evaluation/ingest_samples_v1.json",
+  "manifest_version": "ingest_samples_v1",
+  "chunk_config": {
+    "chunk_size": 512,
+    "chunk_overlap": 64,
+    "layout_noise_deduplication": true
+  },
+  "samples": [
+    {
+      "id": "docx_product_summary",
+      "kind": "docx",
+      "path": "data/metaorological/AI 即时综合感知气象大数据预警平台——产品定位与后期发展方向总结.docx",
+      "manifest_sha256": "97D18FE9D8F1049E0573F50E35C36941F16FB888385639C65A88A7BBA2E212DD",
+      "status": "verified",
+      "reason": null,
+      "source_sha256": "97D18FE9D8F1049E0573F50E35C36941F16FB888385639C65A88A7BBA2E212DD",
+      "source_block_count": 154,
+      "raw_fine_chunk_count": 154,
+      "fine_chunk_count": 154,
+      "quality": {
+        "source_block_count": 154,
+        "fine_chunk_count": 154,
+        "parse_order_rate": 1.0,
+        "locatable_rate": 1.0,
+        "page_locatable_rate": 0.0,
+        "empty_chunk_count": 0,
+        "empty_chunk_rate": 0.0,
+        "duplicate_chunk_count": 0,
+        "duplicate_chunk_rate": 0.0,
+        "deduplicated_layout_noise_count": 0,
+        "ocr_block_count": 0,
+        "ocr_low_quality_block_count": 0,
+        "ocr_low_quality_rate": 0.0,
+        "ocr_confidence_average": null,
+        "quality_passed": true,
+        "quality_failures": []
+      }
+    },
+    {
+      "id": "pdf_volcanic_ash",
+      "kind": "pdf",
+      "path": "data/metaorological/气象卫星在火山灰云监测与扩散预测中的应用进展.pdf",
+      "manifest_sha256": "A8CA796EDB71ECDA6AFA2AB66039573674EC2F76FA2709F4A70ECFF0E107C2BE",
+      "status": "verified",
+      "reason": null,
+      "source_sha256": "A8CA796EDB71ECDA6AFA2AB66039573674EC2F76FA2709F4A70ECFF0E107C2BE",
+      "source_block_count": 742,
+      "raw_fine_chunk_count": 649,
+      "fine_chunk_count": 606,
+      "quality": {
+        "source_block_count": 742,
+        "fine_chunk_count": 606,
+        "parse_order_rate": 1.0,
+        "locatable_rate": 1.0,
+        "page_locatable_rate": 1.0,
+        "empty_chunk_count": 0,
+        "empty_chunk_rate": 0.0,
+        "duplicate_chunk_count": 3,
+        "duplicate_chunk_rate": 0.0049504950495049506,
+        "deduplicated_layout_noise_count": 43,
+        "ocr_block_count": 0,
+        "ocr_low_quality_block_count": 0,
+        "ocr_low_quality_rate": 0.0,
+        "ocr_confidence_average": null,
+        "quality_passed": true,
+        "quality_failures": []
+      }
+    },
+    {
+      "id": "pdf_fengyun_large_candidate",
+      "kind": "large_document",
+      "path": "data/metaorological/风云气象卫星遥感业务应用现状及展望.pdf",
+      "manifest_sha256": "B32804DB41E264B5DF72EA8806A4F172E50DF3A0BC243EE8529BA11565BE531D",
+      "status": "verified",
+      "reason": null,
+      "source_sha256": "B32804DB41E264B5DF72EA8806A4F172E50DF3A0BC243EE8529BA11565BE531D",
+      "source_block_count": 917,
+      "raw_fine_chunk_count": 800,
+      "fine_chunk_count": 660,
+      "quality": {
+        "source_block_count": 917,
+        "fine_chunk_count": 660,
+        "parse_order_rate": 1.0,
+        "locatable_rate": 1.0,
+        "page_locatable_rate": 1.0,
+        "empty_chunk_count": 0,
+        "empty_chunk_rate": 0.0,
+        "duplicate_chunk_count": 11,
+        "duplicate_chunk_rate": 0.016666666666666666,
+        "deduplicated_layout_noise_count": 140,
+        "ocr_block_count": 0,
+        "ocr_low_quality_block_count": 0,
+        "ocr_low_quality_rate": 0.0,
+        "ocr_confidence_average": null,
+        "quality_passed": true,
+        "quality_failures": []
+      }
+    },
+    {
+      "id": "ocr_scan_external_fixture",
+      "kind": "ocr_pdf",
+      "path": "data/evaluation/fixtures/ocr_scan.pdf",
+      "manifest_sha256": null,
+      "status": "not_available",
+      "reason": "fixture_missing"
+    }
+  ],
+  "summary": {
+    "sample_count": 4,
+    "verified_count": 3,
+    "quality_passed_count": 3,
+    "not_available_count": 1,
+    "not_run_count": 0,
+    "parse_failed_count": 0
+  }
+}
