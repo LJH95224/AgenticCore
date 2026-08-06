@@ -5,10 +5,34 @@
 - 字段命名保持与 .env.example 中的 KEY 对齐，便于运维排查。
 """
 
+import re
 from functools import lru_cache
+from typing import Any
+from urllib.parse import unquote, urlsplit
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DATABASE_SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_database_schema_name(value: str, field_name: str) -> str:
+    """校验 PostgreSQL schema 名，避免把配置直接拼进 SQL。"""
+    if not _DATABASE_SCHEMA_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"{field_name} 必须是合法 PostgreSQL schema 名（仅允许字母、数字和下划线）"
+        )
+    return value
+
+
+def validate_agenticcore_database_url(database_url: str) -> None:
+    """校验测试连接串必须指向统一的 agenticcore 数据库。"""
+    database_name = unquote(urlsplit(database_url).path.lstrip("/")).split("?", 1)[0]
+    if database_name != "agenticcore":
+        raise ValueError(
+            "PostgreSQL 数据库必须使用 agenticcore，"
+            f"当前为 {database_name or '<空>'}"
+        )
 
 
 class Settings(BaseSettings):
@@ -27,14 +51,54 @@ class Settings(BaseSettings):
     # --- 数据库（PostgreSQL，会话与消息存储；必须使用 asyncpg 驱动） ---
     # 注：知识切片库由 Milvus 管理（3.5 阶段引入），知识图谱由 Neo4j 管理（3.6 阶段引入），
     #     PostgreSQL 不再承担向量存储职责。
-    # 默认指向 docker-compose 起的本地 postgres:17-alpine（用户/密码/库：postgres/postgres/tyagent）。
+    # 默认指向 docker-compose 起的本地 postgres:17-alpine（用户/密码/库：postgres/postgres/agenticcore）。
     # ⚠️ Windows 必须用 127.0.0.1（IPv6 vpnkit 转发坑详见 docs/celery_dev_guide.md §5.1b）。
     # ⚠️ 密码若含 @ / # / ? 等特殊字符，必须在 .env 中预先 URL 编码
     # （例如 @ -> %40），否则 asyncpg 会把密码后半段当成主机名。
     database_url: str = Field(
-        default="postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/tyagent",
+        default="postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agenticcore",
         alias="DATABASE_URL",
     )
+    database_schema: str = Field(default="public", alias="DATABASE_SCHEMA")
+    test_database_schema: str = Field(
+        default="agenticcore_test", alias="TEST_DATABASE_SCHEMA"
+    )
+    test_database_url: str | None = Field(default=None, alias="TEST_DATABASE_URL")
+
+    # 评估故障注入只允许开发/评估环境显式开启，生产环境默认拒绝请求字段。
+    evaluation_fault_injection_enable: bool = Field(
+        default=False, alias="EVALUATION_FAULT_INJECTION_ENABLE"
+    )
+
+    @field_validator("database_schema", "test_database_schema")
+    @classmethod
+    def validate_schema_name(cls, value: str, info) -> str:
+        """拒绝无法安全放入 search_path 的 schema 名。"""
+        return _validate_database_schema_name(value, info.field_name)
+
+    @field_validator("test_database_url")
+    @classmethod
+    def validate_test_database_url(cls, value: str | None) -> str | None:
+        """测试连接串只能指向统一的 agenticcore 数据库。"""
+        if value:
+            validate_agenticcore_database_url(value)
+        return value
+
+    @property
+    def effective_database_schema(self) -> str:
+        """返回当前进程使用的 schema，测试连接自动隔离到测试 schema。"""
+        if self.test_database_url:
+            return self.test_database_schema
+        return self.database_schema
+
+    @property
+    def evaluation_fault_injection_allowed(self) -> bool:
+        """判断请求级故障注入是否可用。"""
+        return self.evaluation_fault_injection_enable or self.app_env.lower() in {
+            "development",
+            "test",
+            "evaluation",
+        }
     # PostgreSQL 连接池（FastAPI 全局 AsyncEngine 使用；Celery 单任务资源仍用 NullPool）
     database_pool_size: int = Field(default=5, alias="DATABASE_POOL_SIZE")
     database_max_overflow: int = Field(default=10, alias="DATABASE_MAX_OVERFLOW")
@@ -139,6 +203,24 @@ class Settings(BaseSettings):
     # Graph RAG 锚定全局开关；KB.retrieval_config.enable_graph_rag 与
     # API options.enable_graph_rag 都可覆盖。Query 无实体或实体不在图谱时自动短路。
     graph_rag_enable: bool = Field(default=True, alias="GRAPH_RAG_ENABLE")
+    # 向量优先的 Light-Graph 开关；仅在关系型问题或初始召回置信度不足时触发
+    light_graph_enable: bool = Field(default=True, alias="LIGHT_GRAPH_ENABLE")
+    # 初始混合检索最高分低于该值时，允许进入 Light-Graph 补召回
+    light_graph_trigger_score: float = Field(
+        default=0.45, alias="LIGHT_GRAPH_TRIGGER_SCORE", ge=0.0, le=1.0
+    )
+    # 单次 Query 最多送入 Neo4j 的实体数，避免实体抽取结果放大查询成本
+    light_graph_max_entities: int = Field(
+        default=5, alias="LIGHT_GRAPH_MAX_ENTITIES", ge=1, le=10
+    )
+    # 图谱标签补召回的候选上限；最终仍由 top_k 控制上下文数量
+    light_graph_expansion_top_k: int = Field(
+        default=10, alias="LIGHT_GRAPH_EXPANSION_TOP_K", ge=1, le=50
+    )
+    # Light-Graph 二阶段总超时，超时直接保留向量初召回结果
+    light_graph_timeout_s: float = Field(
+        default=3.0, alias="LIGHT_GRAPH_TIMEOUT_S", gt=0.0, le=30.0
+    )
     # multi_query 策略下生成的子查询数量（不含原 query），范围 [2, 5]
     multi_query_count: int = Field(default=3, alias="MULTI_QUERY_COUNT", ge=2, le=5)
     # Query NER 单次 LLM 调用硬超时（秒），超时返 [] 软失败
@@ -268,3 +350,24 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """获取全局唯一的 Settings 实例（带进程级缓存）。"""
     return Settings()
+
+
+def build_pg_connect_args(settings: Settings) -> dict[str, Any]:
+    """构造 PostgreSQL asyncpg 连接参数，并固定当前 schema 搜索路径。"""
+    if "+asyncpg" not in settings.database_url:
+        return {}
+    schema = _validate_database_schema_name(
+        settings.effective_database_schema, "effective_database_schema"
+    )
+    return {
+        "ssl": False,
+        "server_settings": {"search_path": f'"{schema}",public'},
+    }
+
+
+def build_pg_execution_options(settings: Settings) -> dict[str, Any]:
+    """构造 SQLAlchemy schema 映射，确保 ORM DDL/DML 只作用于目标 schema。"""
+    schema = _validate_database_schema_name(
+        settings.effective_database_schema, "effective_database_schema"
+    )
+    return {"schema_translate_map": {None: schema}}

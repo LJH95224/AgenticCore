@@ -43,6 +43,7 @@ async def test_task_resources_disposes_pg_engine_with_close_false(monkeypatch):
             neo4j_uri="bolt://127.0.0.1:7687",
             neo4j_user="neo4j",
             neo4j_password="password",
+            effective_database_schema="agenticcore_test",
         ),
     )
     monkeypatch.setitem(
@@ -59,4 +60,12 @@ async def test_task_resources_disposes_pg_engine_with_close_false(monkeypatch):
     async with _resources.task_resources():
         pass
 
+    mock_engine_call = _resources.create_async_engine.call_args
+    assert mock_engine_call.kwargs["connect_args"] == {
+        "ssl": False,
+        "server_settings": {"search_path": '"agenticcore_test",public'},
+    }
+    assert mock_engine_call.kwargs["execution_options"] == {
+        "schema_translate_map": {None: "agenticcore_test"}
+    }
     mock_engine.dispose.assert_awaited_once_with(close=False)

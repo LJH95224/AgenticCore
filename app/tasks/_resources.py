@@ -22,8 +22,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -33,7 +34,11 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from app.core.config import get_settings
+from app.core.config import (
+    build_pg_connect_args,
+    build_pg_execution_options,
+    get_settings,
+)
 
 if TYPE_CHECKING:
     from neo4j import AsyncDriver
@@ -52,8 +57,8 @@ class TaskResources:
         self,
         engine: AsyncEngine,
         session_factory: async_sessionmaker[AsyncSession],
-        milvus: "MilvusClient",
-        neo4j: "AsyncDriver",
+        milvus: MilvusClient,
+        neo4j: AsyncDriver,
     ) -> None:
         self._engine = engine
         self._session_factory = session_factory
@@ -84,13 +89,11 @@ async def task_resources() -> AsyncIterator[TaskResources]:
     settings = get_settings()
 
     # ── 1) PG engine（NullPool，每次 connect/disconnect）─────────────────
-    connect_args = (
-        {"ssl": False} if "+asyncpg" in settings.database_url else {}
-    )
     engine = create_async_engine(
         settings.database_url,
         poolclass=NullPool,
-        connect_args=connect_args,
+        connect_args=build_pg_connect_args(settings),
+        execution_options=build_pg_execution_options(settings),
         future=True,
     )
     session_factory = async_sessionmaker(

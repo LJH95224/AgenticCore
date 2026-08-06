@@ -17,22 +17,23 @@ Create Date: 2026-06-22 15:31:54.723140+08:00
   这与 V2.0 baseline 完全一致——既然如此，「V1.5 baseline + V2.0 补丁」拆出来意义不大。
 - 单文件双分支既能空库一键初始化，又能旧库无痛升级，是当前最简洁的方案。
 """
-from typing import Sequence, Union
+from collections.abc import Sequence
 
-from alembic import op
-import sqlalchemy as sa
 from sqlalchemy import inspect
 
+from alembic import context, op
 
 # revision identifiers, used by Alembic.
 revision: str = 'b74589b68f7d'
-down_revision: Union[str, Sequence[str], None] = None
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def _kb_files_exists() -> bool:
     """检查 kb_files 表是否存在（区分空库 vs 旧 V1.5 库）。"""
+    if context.is_offline_mode():
+        return False
     bind = op.get_bind()
     insp = inspect(bind)
     return insp.has_table("kb_files")
@@ -56,7 +57,8 @@ def upgrade() -> None:
         from app.models.base import Base
 
         bind = op.get_bind()
-        Base.metadata.create_all(bind=bind)
+        # 离线模式的 MockConnection 无法执行 checkfirst 检查，但可以直接渲染 DDL。
+        Base.metadata.create_all(bind=bind, checkfirst=not context.is_offline_mode())
         # create_all 已经把 updated_at + 索引建上了，跳过后续 ALTER
         return
 

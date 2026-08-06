@@ -23,16 +23,20 @@ from app.api.exceptions import register_exception_handlers
 from app.api.v2.router import router as v2_router
 from app.core.config import get_settings
 from app.core.logging import setup_logging
-from app.db.session import engine
+from app.db.session import engine, ensure_database_schema
 from app.kg import close_neo4j, init_neo4j
+
+# 必须导入模型才能让 Base.metadata 感知到它们（PRD §5.2、§5.3）。
+from app.models import (  # noqa: F401
+    AgentTrace,
+    ChatMessage,
+    ChatSession,
+    EvalTask,
+    KbFile,
+    KnowledgeBase,
+)
 from app.models.base import Base
 from app.rag import close_milvus, init_milvus
-
-# 必须导入模型才能让 Base.metadata 感知到它们
-# KnowledgeBase / KbFile 两张表（PRD §5.2、§5.3）
-from app.models import ChatMessage, ChatSession, KbFile, KnowledgeBase  # noqa: F401
-# AgentTrace / EvalTask（lifespan create_all 时自动建表）
-from app.models import AgentTrace, EvalTask  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +89,7 @@ def _build_v2_compat_alter_sql(existing: dict[str, set[str]]) -> list[str]:
 
 async def _ensure_v2_compat_columns() -> None:
     """启动期幂等补齐新增 PG 列，兼容旧数据库。"""
+    schema = get_settings().effective_database_schema
     table_names = tuple(_V2_COMPAT_COLUMNS)
     async with engine.begin() as conn:
         rows = await conn.execute(
@@ -92,11 +97,11 @@ async def _ensure_v2_compat_columns() -> None:
                 """
                 SELECT table_name, column_name
                 FROM information_schema.columns
-                WHERE table_schema = 'public'
+                WHERE table_schema = :table_schema
                   AND table_name IN :table_names
                 """
             ).bindparams(bindparam("table_names", expanding=True)),
-            {"table_names": list(table_names)},
+            {"table_schema": schema, "table_names": list(table_names)},
         )
         existing: dict[str, set[str]] = {name: set() for name in table_names}
         for table_name, column_name in rows:
@@ -128,6 +133,8 @@ async def _create_all_with_retry(max_attempts: int = 10) -> None:
     last_err: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         try:
+            # Schema 创建与建表共用同一套 PG 启动重试，避免数据库刚启动时漏掉 schema。
+            await ensure_database_schema()
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
             return

@@ -20,6 +20,8 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import validate_agenticcore_database_url
+
 
 # ────────────── 自动加载 .env ──────────────
 # pytest 进程启动时，pydantic-settings 还没初始化，conftest 里裸 os.getenv 读不到 .env
@@ -91,14 +93,23 @@ def collect_route_paths(router_or_app) -> list[str]:
 
 # ────────────── 集成测试 DB 相关 ──────────────
 
-# 优先用 TEST_DATABASE_URL（指向专用测试库）；未设则回退到 .env 里的 DATABASE_URL，
-# 让集成测试开箱即跑，不必额外配置环境变量。
-TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
+# 优先使用显式测试 URL，再回退到应用 URL；两者都未配置时使用统一开发库，
+# 测试通过独立 schema 隔离，不再依赖 tyagent_test 数据库。
+TEST_DATABASE_URL = (
+    os.getenv("TEST_DATABASE_URL")
+    or os.getenv("DATABASE_URL")
+    or "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agenticcore"
+)
 HAS_DB = bool(TEST_DATABASE_URL)
 
 if HAS_DB:
+    validate_agenticcore_database_url(TEST_DATABASE_URL)
+    os.environ.setdefault("TEST_DATABASE_SCHEMA", "agenticcore_test")
+    os.environ["TEST_DATABASE_URL"] = TEST_DATABASE_URL
     os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["APP_DEBUG"] = "false"
+# 单元测试会 patch LiteLLM 调用，但业务配置仍要求模型名存在；占位值不会发起外部请求。
+os.environ.setdefault("LITELLM_MODEL", "test/mock-model")
 
 
 skip_without_db = pytest.mark.skipif(
@@ -118,16 +129,18 @@ async def _create_all_with_retry(engine, max_attempts: int = 2) -> None:
     """
     import asyncio
 
+    from app.db.session import ensure_database_schema
     from app.models.base import Base
 
     last_err: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         try:
+            await ensure_database_schema()
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.drop_all)
                 await conn.run_sync(Base.metadata.create_all)
             return
-        except (OSError, asyncio.TimeoutError) as e:
+        except (OSError, TimeoutError) as e:
             last_err = e
             if attempt < max_attempts:
                 import logging
@@ -246,7 +259,6 @@ async def kb_client() -> AsyncIterator[AsyncClient]:
 
     from app.db.session import engine
     from app.main import app
-
     await _create_all_with_retry(engine)
 
     # 只 monkeypatch Neo4j（S5 才接通），保留 Milvus

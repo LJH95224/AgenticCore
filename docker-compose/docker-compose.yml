@@ -131,9 +131,9 @@ services:
   # ------------------------------------------------------------
   # 端口：5432
   # 镜像：postgres:17-alpine（与 V1.0 联调通过的 PostgreSQL 17 对齐）
-  # 默认账号 / 库：postgres / postgres / tyagent
-  #   - 与 .env.example 中 DATABASE_URL 一致，开箱即用
-  #   - 集成测试用 tyagent_test（init 脚本会自动建）
+  # 默认账号 / 库：postgres / postgres / agenticcore
+  #   - 与 README 中 DATABASE_URL 一致，开发、FastAPI、Celery、Alembic 共用
+  #   - 集成测试仍连接 agenticcore，但使用 agenticcore_test schema 隔离
   # 持久化卷：d:/dockerVolumes/postgres/data
   # 性能调优：默认参数即可（开发态），生产部署需做 shared_buffers / wal 调优
   # ============================================================

@@ -16,6 +16,7 @@
 import os
 from collections.abc import AsyncIterator
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -24,23 +25,22 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from app.core.config import get_settings
+from app.core.config import (
+    build_pg_connect_args,
+    build_pg_execution_options,
+    get_settings,
+)
 
 _settings = get_settings()
 
 
 def _build_engine_kwargs(settings, *, in_test_mode: bool) -> dict:
     """构造 SQLAlchemy AsyncEngine 参数，便于单测连接池配置。"""
-    # asyncpg connect_args：
-    # - ssl=False 强制关闭 SSL 探测。
-    #   asyncpg 默认 ssl='prefer'，在 Windows 上 SSL 握手偶发 [WinError 121]
-    #   信号灯超时，破坏开发体验。如果服务端要求 SSL，可改成 'require' 或自定义
-    #   SSL Context。本项目当前 PG 实例未配置 SSL，所以直接关闭最稳。
-    connect_args = {"ssl": False} if "+asyncpg" in settings.database_url else {}
     kwargs: dict = {
         "echo": False,
         "future": True,
-        "connect_args": connect_args,
+        "connect_args": build_pg_connect_args(settings),
+        "execution_options": build_pg_execution_options(settings),
     }
     if in_test_mode:
         kwargs["poolclass"] = NullPool
@@ -65,6 +65,14 @@ engine: AsyncEngine = create_async_engine(
     _settings.database_url,
     **_engine_kwargs,
 )
+
+
+async def ensure_database_schema() -> None:
+    """幂等创建当前进程使用的 PostgreSQL schema。"""
+    schema = _settings.effective_database_schema
+    quoted_schema = f'"{schema}"'
+    async with engine.begin() as conn:
+        await conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema}"))
 
 # expire_on_commit=False：避免 commit 后 ORM 对象属性被过期
 # （在异步场景下访问过期属性会触发隐式 IO，体验很糟糕）
