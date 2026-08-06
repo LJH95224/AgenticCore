@@ -317,6 +317,38 @@ async def test_main_happy_path(patched_resources, patched_pipeline):
     assert mock_resources.neo4j.session.called
 
 
+async def test_main_persists_ner_batch_status(patched_resources, patched_pipeline, monkeypatch):
+    """入库检查点应记录 NER 批次状态，区分成功与软失败。"""
+    mock_resources, mock_db, mock_result = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    file_record = _make_file(file_id, kb_id)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    async def fake_ner(chunks):
+        from app.tasks.ingest_task import NERBatchResult
+
+        return NERBatchResult([[] for _ in chunks], status="soft_failed")
+
+    monkeypatch.setattr(ingest_task, "_step_ner", fake_ner)
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    ner_metadata = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) != "doc_metadata":
+                continue
+            payload = value.value
+            if isinstance(payload, dict) and "_ingest_ner" in payload:
+                ner_metadata.append(payload["_ingest_ner"])
+
+    assert ner_metadata
+    assert ner_metadata[-1]["status"] == "soft_failed"
+
+
 async def test_main_persists_ingest_quality_report(patched_resources, patched_pipeline):
     """入库完成时返回并持久化解析/切片质量报告。"""
     mock_resources, mock_db, mock_result = patched_resources

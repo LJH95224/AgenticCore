@@ -7,7 +7,6 @@ import pytest
 
 from app.kg.ner import _parse_entities, run_ner
 
-
 # ──────────────────── _parse_entities 纯逻辑 ────────────────────
 
 
@@ -157,6 +156,7 @@ async def test_run_ner_returns_parsed_entities(mock_settings, monkeypatch):
     result = await run_ner("北京今天天气晴")
     assert len(result) == 1
     assert result[0]["name"] == "北京"
+    assert result.status == "success"
 
 
 @pytest.mark.asyncio
@@ -170,6 +170,7 @@ async def test_run_ner_returns_empty_on_json_failure(mock_settings, monkeypatch)
 
     result = await run_ner("文本")
     assert result == []
+    assert result.status == "soft_failed"
 
 
 @pytest.mark.asyncio
@@ -180,13 +181,18 @@ async def test_run_ner_returns_empty_on_llm_exception(mock_settings, monkeypatch
 
     result = await run_ner("文本")
     assert result == []
+    assert result.status == "soft_failed"
 
 
 @pytest.mark.asyncio
 async def test_run_ner_empty_input_returns_empty(mock_settings):
     """空文本 / 仅空白：直接返回 []，不调 LLM。"""
-    assert await run_ner("") == []
-    assert await run_ner("   \n\t  ") == []
+    empty = await run_ner("")
+    whitespace = await run_ner("   \n\t  ")
+    assert empty == []
+    assert whitespace == []
+    assert empty.status == "success"
+    assert whitespace.status == "success"
 
 
 @pytest.mark.asyncio

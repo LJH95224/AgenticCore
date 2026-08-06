@@ -34,6 +34,17 @@ logger = logging.getLogger(__name__)
 
 # 实体类型枚举（与 PRD 通用 NER 约定一致）
 ALLOWED_ENTITY_TYPES = {"PERSON", "LOCATION", "ORG", "TIME", "OTHER"}
+NER_RESULT_STATUSES = {"success", "soft_failed"}
+
+
+class NERResult(list[dict]):
+    """保留列表兼容性的 NER 结果，并附带单次调用状态。"""
+
+    def __init__(self, entities: list[dict] | None = None, *, status: str):
+        if status not in NER_RESULT_STATUSES:
+            raise ValueError(f"未知 NER 结果状态: {status}")
+        super().__init__(entities or [])
+        self.status = status
 
 NER_SYSTEM_PROMPT = """你是一个命名实体识别助手。从用户给的中文文本中抽取通用命名实体。
 
@@ -115,7 +126,7 @@ def _parse_entities(content: str) -> list[dict]:
     return cleaned
 
 
-async def run_ner(text: str) -> list[dict]:
+async def run_ner(text: str) -> NERResult:
     """对单段文本做 NER，返回 [{"name":..., "type":...}, ...] 已去重。
 
     异常或解析失败时返回 []，**不抛错**（NER 失败不应阻断入库主链路）。
@@ -127,13 +138,13 @@ async def run_ner(text: str) -> list[dict]:
         实体列表；空列表表示无实体或抽取失败
     """
     if not text or not text.strip():
-        return []
+        return NERResult(status="success")
 
     try:
         kwargs = _resolve_ner_kwargs(text)
     except ValueError as e:
         logger.error("NER 配置错误：%s", e)
-        return []
+        return NERResult(status="soft_failed")
 
     try:
         settings = get_settings()
@@ -151,20 +162,22 @@ async def run_ner(text: str) -> list[dict]:
         content = resp_dict["choices"][0]["message"]["content"]
         entities = _parse_entities(content)
         logger.debug("NER 命中 %d 个实体（文本长度 %d）", len(entities), len(text))
-        return entities
+        return NERResult(entities, status="success")
 
     except json.JSONDecodeError as e:
         logger.warning("NER 输出 JSON 解析失败：%s | 内容前 200 字: %r",
                        e, content[:200] if 'content' in locals() else "")
-        return []
+        return NERResult(status="soft_failed")
     except Exception as e:  # noqa: BLE001
         # 软失败：限流 / 网络抖动 / 模型异常都吞掉，记日志不阻断
         logger.warning("NER 调用失败（已忽略）：%s: %s", type(e).__name__, e)
-        return []
+        return NERResult(status="soft_failed")
 
 
 __all__ = [
     "run_ner",
+    "NERResult",
+    "NER_RESULT_STATUSES",
     "NER_SYSTEM_PROMPT",
     "ALLOWED_ENTITY_TYPES",
     "_parse_entities",  # 暴露给单测

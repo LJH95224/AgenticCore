@@ -128,6 +128,16 @@ MILVUS_BATCH_SIZE = 50
 NER_CONCURRENCY = 8
 NER_SINGLE_TIMEOUT_SECONDS = 25
 
+
+class NERBatchResult(list[list[dict]]):
+    """保留批量列表兼容性的 NER 结果，并附带批次状态。"""
+
+    def __init__(self, results: list[list[dict]], *, status: str):
+        if status not in {"success", "soft_failed", "skipped"}:
+            raise ValueError(f"未知 NER 批次状态: {status}")
+        super().__init__(results)
+        self.status = status
+
 # Milvus 字段长度上限（防御性截断）
 _MAX_ENTITY_TAG_BYTES = 64
 _MAX_ENTITY_TAGS_PER_CHUNK = 50
@@ -797,7 +807,7 @@ def _step_milvus_write_v2(
     )
 
 
-async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
+async def _step_ner(chunks: list[StructuredChunk]) -> NERBatchResult:
     """Step 9: NER 实体抽取 → 写入 Neo4j（软失败）。
 
     大文档按配置批次调度，避免一次性创建所有 chunk 的协程和请求。
@@ -805,32 +815,37 @@ async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
     settings = get_settings()
     if settings.skip_ner:
         logger.warning("SKIP_NER=true 跳过实体抽取（共 %d chunks）", len(chunks))
-        return [[] for _ in chunks]
+        return NERBatchResult([[] for _ in chunks], status="skipped")
 
     from app.kg.ner import run_ner
 
     sem = asyncio.Semaphore(NER_CONCURRENCY)
     total = len(chunks)
     completed = 0
+    all_successful = True
     batch_size = max(1, int(getattr(settings, "ingest_ner_batch_size", 32)))
 
     async def _safe_ner(idx: int, text: str) -> list[dict]:
-        nonlocal completed
+        nonlocal all_successful, completed
         async with sem:
             try:
                 result = await asyncio.wait_for(
                     run_ner(text), timeout=NER_SINGLE_TIMEOUT_SECONDS
                 )
+                if getattr(result, "status", "success") != "success":
+                    all_successful = False
             except TimeoutError:
                 logger.warning("NER 超时（软失败） chunk_idx=%d", idx)
+                all_successful = False
                 result = []
             except Exception as e:  # noqa: BLE001
                 logger.warning("NER 调用失败（软失败） chunk_idx=%d: %s", idx, e)
+                all_successful = False
                 result = []
             completed += 1
             if (completed * 10) // total != ((completed - 1) * 10) // total or completed % 10 == 0:
                 logger.info("NER 进度: %d/%d (%.0f%%)", completed, total, completed / total * 100)
-            return result
+            return list(result)
 
     results: list[list[dict]] = [[] for _ in chunks]
     for batch_start in range(0, total, batch_size):
@@ -854,10 +869,14 @@ async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
                 batch_start,
                 batch_end - batch_start,
             )
+            all_successful = False
             continue
         results[batch_start:batch_end] = batch_results
 
-    return results
+    return NERBatchResult(
+        results,
+        status="success" if all_successful else "soft_failed",
+    )
 
 
 def _step_bm25_auto() -> None:
@@ -1224,13 +1243,20 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
 
         # Step 9: NER —— 仅对 fine_chunks 跑（粗粒度摘要 + 表格描述都是合成文本，
         # 不应抽出新实体）。给 td/coarse 补空 entities 列表，对齐 zip 长度。
-        chunk_entities_fine = await _step_ner(fine_chunks)
+        ner_result = await _step_ner(fine_chunks)
+        chunk_entities_fine = [list(entities) for entities in ner_result]
         entity_count_total = sum(len(es) for es in chunk_entities_fine)
         chunk_entities = (
             chunk_entities_fine + [[] for _ in td_chunks] + [[] for _ in coarse_chunks]
         )
+        ner_metadata = dict(ingest_metadata)
+        ner_metadata["_ingest_ner"] = {
+            "status": getattr(ner_result, "status", "unknown"),
+            "fine_chunk_count": len(fine_chunks),
+            "entity_count": entity_count_total,
+        }
         ingest_metadata = record_ingest_stage(
-            ingest_metadata,
+            ner_metadata,
             INGEST_STAGE_NER,
             run_id=run_id,
         )
