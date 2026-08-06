@@ -140,6 +140,12 @@ class Settings(BaseSettings):
     embedding_api_base: str | None = Field(default=None, alias="EMBEDDING_API_BASE")
     # 必须与 Milvus Collection 中 vector 字段的 dim 严格一致，否则写入/检索都会出错
     embedding_dimension: int = Field(default=4096, alias="EMBEDDING_DIMENSION")
+    # 可选：Embedding 每输入 token 的美元成本；未配置时保持成本未知，不伪造零成本
+    embedding_input_cost_per_token: float | None = Field(
+        default=None,
+        alias="EMBEDDING_INPUT_COST_PER_TOKEN",
+        ge=0,
+    )
 
     # --- RAG 权限基线（硬编码，接入用户体系后再替换） ---
     # 工具内部检索时会自动追加 ARRAY_CONTAINS(allowed_roles, rag_default_role) 过滤
