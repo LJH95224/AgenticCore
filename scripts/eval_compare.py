@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from app.agent.authorization import authorize_agent_request  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
+from app.core.logging import setup_logging  # noqa: E402
 from app.evaluation.dataset import (  # noqa: E402
     EvaluationDataset,
     dataset_fingerprint,
@@ -499,7 +500,7 @@ def main() -> None:
     parser.add_argument("--http-timeout", type=int, default=180)
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    setup_logging(debug=False)
     asyncio.run(run(args))
 
 

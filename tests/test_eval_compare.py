@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,6 +92,23 @@ def test_runtime_environment_loads_project_dotenv_for_dataset_placeholders(monke
     runner._load_runtime_environment()
 
     assert os.environ["P0_EVAL_KB_ID"] == expected_kb_id
+
+
+def test_eval_entrypoint_uses_encoding_safe_logging(monkeypatch) -> None:
+    """评估入口应复用项目日志初始化，避免 Windows 编码异常。"""
+    logging_calls: list[bool] = []
+
+    monkeypatch.setattr(
+        runner,
+        "setup_logging",
+        lambda debug=False: logging_calls.append(debug),
+    )
+    monkeypatch.setattr(runner.asyncio, "run", lambda coroutine: coroutine.close())
+    monkeypatch.setattr(sys, "argv", ["eval_compare.py", "--limit", "1"])
+
+    runner.main()
+
+    assert logging_calls == [False]
 
 
 def test_rag_case_preserves_zero_usage_and_citation() -> None:
