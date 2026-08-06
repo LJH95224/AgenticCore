@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api import error_codes
 from app.api.exceptions import BusinessError
 from app.core.config import get_settings
+from app.ingest.artifacts import cleanup_file_artifacts
 from app.ingest.parser import (
     check_mime_compatibility,
     is_supported_filename,
@@ -332,6 +333,7 @@ def _safe_remove_disk(file_path: str) -> None:
     try:
         if p.exists():
             p.unlink()
+        cleanup_file_artifacts(p)
         # 删空目录 {file_id}/，不动 {kb_id}/（其他文件可能还在）
         parent = p.parent
         if parent.exists() and not any(parent.iterdir()):

@@ -35,12 +35,20 @@ import logging
 import traceback
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select, update
 
 from app.core.async_utils import gather_with_timeout
 from app.core.config import get_settings
+from app.ingest.artifacts import (
+    IngestArtifactError,
+    IngestArtifactStore,
+    deserialize_blocks,
+    deserialize_chunks,
+    serialize_blocks,
+    serialize_chunks,
+)
 from app.ingest.checkpoint import (
     INGEST_CHECKPOINT_KEY,
     INGEST_STAGE_BM25,
@@ -209,12 +217,14 @@ async def _set_stage_progress(
     status: str | None = None,
     chunk_count: int | None = None,
     entity_count: int | None = None,
+    artifact: dict[str, Any] | None = None,
 ) -> dict:
     """记录阶段检查点并同步推进度。"""
     checkpointed_metadata = record_ingest_stage(
         doc_metadata,
         stage,
         run_id=run_id,
+        artifact=artifact,
     )
     await _set_progress(
         resources,
@@ -226,6 +236,45 @@ async def _set_stage_progress(
         doc_metadata=checkpointed_metadata,
     )
     return checkpointed_metadata
+
+
+def _read_stage_artifact(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    stage: str,
+) -> Any | None:
+    """读取阶段产物；缺失或校验失败时返回 None 并回退重算。"""
+    reference = checkpoint.get("artifacts", {}).get(stage)
+    if not isinstance(reference, dict):
+        return None
+    try:
+        return store.read_json(reference)
+    except (IngestArtifactError, OSError, ValueError) as exc:
+        logger.warning(
+            "入库阶段产物不可恢复，将重算 stage=%s error_type=%s",
+            stage,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _write_stage_artifact(
+    store: IngestArtifactStore,
+    stage: str,
+    payload: Any,
+) -> dict[str, Any] | None:
+    """持久化阶段产物；磁盘优化失败不阻断入库主链路。"""
+    if not store.source_path.is_file():
+        return None
+    try:
+        return store.write_json(stage, payload)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning(
+            "入库阶段产物写入失败，将继续执行主链路 stage=%s error_type=%s",
+            stage,
+            type(exc).__name__,
+        )
+        return None
 
 
 async def _load_file_record(
@@ -771,13 +820,14 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
                 f"file_id={file_id} 实际 kb_id={file_record.kb_id} 与传入 {kb_id} 不一致"
             )
 
-        # 检查点只记录阶段，不保存大文档中间产物；重试时会重放纯计算阶段。
+        # 检查点保存阶段引用，文档内容放在上传文件目录下的中间产物目录。
         ingest_metadata = dict(file_record.doc_metadata or {})
         checkpoint = read_ingest_checkpoint(ingest_metadata)
         can_resume = can_resume_ingest(file_record.status, ingest_metadata)
         run_id = checkpoint["run_id"] if can_resume else uuid.uuid4().hex
         if not can_resume:
             ingest_metadata.pop(INGEST_CHECKPOINT_KEY, None)
+        artifact_store = IngestArtifactStore(file_record.file_path, run_id=run_id)
 
         # Step 1: 标记 processing
         await _set_progress(
@@ -788,8 +838,69 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             doc_metadata=ingest_metadata,
         )
 
+        # Step 2/3: 优先恢复切片快照，其次恢复解析快照，最后读取原文件重算。
+        parsed_payload = (
+            _read_stage_artifact(artifact_store, checkpoint, INGEST_STAGE_PARSED)
+            if can_resume
+            else None
+        )
+        split_payload = (
+            _read_stage_artifact(artifact_store, checkpoint, INGEST_STAGE_SPLIT)
+            if can_resume
+            else None
+        )
+        blocks: list[StructuredBlock] | None = None
+        fine_chunks: list[StructuredChunk] | None = None
+        deduplicated_layout_noise_count = 0
+        parsed_artifact: dict[str, Any] | None = None
+        split_artifact: dict[str, Any] | None = None
+
+        if isinstance(split_payload, dict):
+            try:
+                restored_blocks = deserialize_blocks(split_payload.get("blocks"))
+                restored_chunks = deserialize_chunks(split_payload.get("fine_chunks"))
+                if not restored_blocks or not restored_chunks:
+                    raise IngestArtifactError("切片阶段产物为空")
+                blocks = restored_blocks
+                fine_chunks = restored_chunks
+                deduplicated_layout_noise_count = int(
+                    split_payload.get("deduplicated_layout_noise_count", 0)
+                )
+                split_artifact = checkpoint.get("artifacts", {}).get(INGEST_STAGE_SPLIT)
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "切片阶段产物字段无效，将回退到解析阶段 error_type=%s",
+                    type(exc).__name__,
+                )
+
+        if blocks is None and parsed_payload is not None:
+            try:
+                restored_blocks = deserialize_blocks(parsed_payload)
+                if restored_blocks:
+                    blocks = restored_blocks
+                    parsed_artifact = checkpoint.get("artifacts", {}).get(
+                        INGEST_STAGE_PARSED
+                    )
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "解析阶段产物字段无效，将回退到原文件解析 error_type=%s",
+                    type(exc).__name__,
+                )
+
         # Step 2: 结构感知解析（IDP-01）
-        blocks = await _step_parse_structured(file_record)
+        if blocks is None:
+            blocks = await _step_parse_structured(file_record)
+            parsed_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_PARSED,
+                serialize_blocks(blocks),
+            )
+        elif parsed_artifact is None:
+            parsed_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_PARSED,
+                serialize_blocks(blocks),
+            )
         ingest_metadata = await _set_stage_progress(
             resources,
             file_id,
@@ -797,18 +908,29 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             stage=INGEST_STAGE_PARSED,
             doc_metadata=ingest_metadata,
             run_id=run_id,
+            artifact=parsed_artifact,
         )
 
         # Step 3: 结构感知切片（IDP-02）
-        fine_chunks = _step_split_structured(blocks, kb)
-        fine_chunks, deduplicated_layout_noise_count = deduplicate_layout_noise_chunks(
-            fine_chunks
-        )
-        if deduplicated_layout_noise_count:
-            logger.info(
-                "已移除 PDF 布局噪声重复 chunk file_id=%s count=%d",
-                file_id,
-                deduplicated_layout_noise_count,
+        if fine_chunks is None:
+            fine_chunks = _step_split_structured(blocks, kb)
+            fine_chunks, deduplicated_layout_noise_count = deduplicate_layout_noise_chunks(
+                fine_chunks
+            )
+            if deduplicated_layout_noise_count:
+                logger.info(
+                    "已移除 PDF 布局噪声重复 chunk file_id=%s count=%d",
+                    file_id,
+                    deduplicated_layout_noise_count,
+                )
+            split_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_SPLIT,
+                {
+                    "blocks": serialize_blocks(blocks),
+                    "fine_chunks": serialize_chunks(fine_chunks),
+                    "deduplicated_layout_noise_count": deduplicated_layout_noise_count,
+                },
             )
         ingest_metadata = await _set_stage_progress(
             resources,
@@ -817,6 +939,7 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             stage=INGEST_STAGE_SPLIT,
             doc_metadata=ingest_metadata,
             run_id=run_id,
+            artifact=split_artifact,
         )
 
         document_id = str(file_record.id)

@@ -17,11 +17,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.ingest.artifacts import (
+    IngestArtifactStore,
+    serialize_blocks,
+    serialize_chunks,
+)
 from app.ingest.checkpoint import (
     INGEST_STAGE_COMPLETED,
     INGEST_STAGE_EMBEDDED,
     INGEST_STAGE_PARSED,
+    INGEST_STAGE_SPLIT,
     read_ingest_checkpoint,
+    record_ingest_stage,
 )
 from app.ingest.parser import ParseError, StructuredBlock
 from app.ingest.splitter import Chunk
@@ -375,6 +382,71 @@ async def test_main_persists_ordered_ingest_stage_checkpoint(
         "bm25",
         INGEST_STAGE_COMPLETED,
     ]
+
+
+@pytest.mark.asyncio
+async def test_main_resumes_from_persisted_split_artifact(
+    patched_resources, patched_pipeline, tmp_path
+):
+    """失败重试时应从有效的切片产物恢复，不重复解析原文件。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+
+    blocks = [
+        StructuredBlock(
+            block_id="artifact-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="artifact-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_SPLIT, artifact=split_ref
+    )
+    file_record.doc_metadata = metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    patched_pipeline.assert_not_called()
+    assert result["fine_chunk_count"] == 1
+    assert result["status"] == FILE_STATUS_COMPLETED
 
 
 async def test_record_milvus_commit_updates_file_and_kb_count_in_one_transaction(

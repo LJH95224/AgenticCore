@@ -67,3 +67,28 @@ def test_can_resume_requires_interrupted_status_and_checkpoint():
     assert can_resume_ingest("pending", metadata) is False
     assert can_resume_ingest("completed", metadata) is False
     assert can_resume_ingest("failed", {}) is False
+
+
+def test_record_stage_persists_artifact_refs_and_reset_filters_later_stages():
+    parsed_ref = {"version": "p1-v1", "path": ".ingest/run-1/parsed.json"}
+    embedded_ref = {"version": "p1-v1", "path": ".ingest/run-1/embedded.json"}
+
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_EMBEDDED, artifact=embedded_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_COMPLETED)
+
+    checkpoint = read_ingest_checkpoint(metadata)
+    assert checkpoint["artifacts"] == {
+        INGEST_STAGE_PARSED: parsed_ref,
+        INGEST_STAGE_EMBEDDED: embedded_ref,
+    }
+
+    reset = reset_after_external_cleanup(metadata)
+    assert read_ingest_checkpoint(reset)["artifacts"] == {
+        INGEST_STAGE_PARSED: parsed_ref,
+        INGEST_STAGE_EMBEDDED: embedded_ref,
+    }

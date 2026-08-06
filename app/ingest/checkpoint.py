@@ -54,6 +54,7 @@ def _empty_checkpoint() -> dict:
         "version": INGEST_CHECKPOINT_VERSION,
         "run_id": None,
         "completed_stages": [],
+        "artifacts": {},
         "last_completed_stage": None,
         "external_cleanup_required": False,
     }
@@ -76,6 +77,12 @@ def read_ingest_checkpoint(doc_metadata: Mapping | None) -> dict:
         if stage in INGEST_STAGE_ORDER
     }
     ordered_completed = [stage for stage in INGEST_STAGE_ORDER if stage in completed]
+    raw_artifacts = raw.get("artifacts", {})
+    artifacts = {
+        stage: dict(reference)
+        for stage, reference in raw_artifacts.items()
+        if stage in INGEST_STAGE_ORDER and isinstance(reference, Mapping)
+    } if isinstance(raw_artifacts, Mapping) else {}
     last_stage = raw.get("last_completed_stage")
     if last_stage not in ordered_completed:
         last_stage = ordered_completed[-1] if ordered_completed else None
@@ -88,6 +95,7 @@ def read_ingest_checkpoint(doc_metadata: Mapping | None) -> dict:
         "version": INGEST_CHECKPOINT_VERSION,
         "run_id": run_id,
         "completed_stages": ordered_completed,
+        "artifacts": artifacts,
         "last_completed_stage": last_stage,
         "external_cleanup_required": bool(raw.get("external_cleanup_required", False)),
         "updated_at": raw.get("updated_at"),
@@ -100,8 +108,9 @@ def record_ingest_stage(
     stage: str,
     *,
     run_id: str | None = None,
+    artifact: Mapping | None = None,
 ) -> dict:
-    """记录一个已完成阶段，重复记录不会产生重复项。"""
+    """记录一个已完成阶段及可选中间产物引用，重复记录不会产生重复项。"""
     if stage not in INGEST_STAGE_ORDER:
         raise ValueError(f"未知入库阶段: {stage}")
 
@@ -112,11 +121,15 @@ def record_ingest_stage(
     completed.add(stage)
     ordered_completed = [stage_name for stage_name in INGEST_STAGE_ORDER if stage_name in completed]
     last_completed_stage = ordered_completed[-1]
+    artifacts = dict(checkpoint["artifacts"])
+    if artifact is not None:
+        artifacts[stage] = dict(artifact)
 
     metadata[INGEST_CHECKPOINT_KEY] = {
         "version": INGEST_CHECKPOINT_VERSION,
         "run_id": resolved_run_id,
         "completed_stages": ordered_completed,
+        "artifacts": artifacts,
         "last_completed_stage": last_completed_stage,
         "external_cleanup_required": False,
         "updated_at": _utc_now_iso(),
@@ -135,10 +148,16 @@ def reset_after_external_cleanup(doc_metadata: Mapping | None) -> dict:
         if INGEST_STAGE_ORDER.index(stage)
         <= INGEST_STAGE_ORDER.index(_REPLAYABLE_STAGE_LIMIT)
     ]
+    replayable_artifacts = {
+        stage: reference
+        for stage, reference in checkpoint["artifacts"].items()
+        if stage in replayable
+    }
     metadata[INGEST_CHECKPOINT_KEY] = {
         "version": INGEST_CHECKPOINT_VERSION,
         "run_id": checkpoint["run_id"] or uuid.uuid4().hex,
         "completed_stages": replayable,
+        "artifacts": replayable_artifacts,
         "last_completed_stage": replayable[-1] if replayable else None,
         "external_cleanup_required": False,
         "updated_at": _utc_now_iso(),
