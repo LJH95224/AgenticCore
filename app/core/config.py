@@ -241,6 +241,22 @@ class Settings(BaseSettings):
     # 文档元数据提取时取前 N 个字符做输入（PRD §IDP-05 推荐前 3000 token，约 8000 中文）
     idp_doc_meta_input_chars: int = Field(default=8000, alias="IDP_DOC_META_INPUT_CHARS")
 
+    # --- 入库 OCR（P1-02） ---
+    # 默认关闭；开启后仅对没有原生文本层的 PDF 页面做 OCR 回退。
+    ingest_ocr_enable: bool = Field(default=False, alias="INGEST_OCR_ENABLE")
+    ingest_ocr_language: str = Field(default="chi_sim+eng", alias="INGEST_OCR_LANGUAGE")
+    ingest_ocr_dpi: int = Field(default=200, alias="INGEST_OCR_DPI", ge=72, le=600)
+    # OCR 结果置信度统一为 0 到 1；低于阈值的页面只告警，不阻断入库。
+    ingest_ocr_min_confidence: float = Field(
+        default=0.6, alias="INGEST_OCR_MIN_CONFIDENCE", ge=0.0, le=1.0
+    )
+    # 可选的 Tesseract 可执行文件路径；为空时使用系统 PATH。
+    ingest_ocr_tesseract_cmd: str | None = Field(
+        default=None, alias="INGEST_OCR_TESSERACT_CMD"
+    )
+    # 大文档 NER 每批最多创建的协程数量，避免一次性 materialize 全部任务。
+    ingest_ner_batch_size: int = Field(default=32, alias="INGEST_NER_BATCH_SIZE", ge=1, le=500)
+
     # --- 答案自检（CHC-04） ---
     # 留空则复用 LITELLM_MODEL（与 IDP_LLM_MODEL / KG_NER_MODEL 同款解耦风格）
     faithfulness_model: str | None = Field(default=None, alias="FAITHFULNESS_CHECK_MODEL")

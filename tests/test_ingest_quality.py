@@ -75,6 +75,10 @@ def test_quality_report_passes_clean_ordered_chunks():
         "empty_chunk_rate": 0.0,
         "duplicate_chunk_count": 0,
         "duplicate_chunk_rate": 0.0,
+        "ocr_block_count": 0,
+        "ocr_low_quality_block_count": 0,
+        "ocr_low_quality_rate": 0.0,
+        "ocr_confidence_average": None,
         "quality_passed": True,
         "quality_failures": [],
     }

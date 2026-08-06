@@ -31,6 +31,10 @@ class IngestQualityReport:
     empty_chunk_rate: float
     duplicate_chunk_count: int
     duplicate_chunk_rate: float
+    ocr_block_count: int
+    ocr_low_quality_block_count: int
+    ocr_low_quality_rate: float
+    ocr_confidence_average: float | None
     quality_passed: bool
     quality_failures: tuple[str, ...]
 
@@ -46,6 +50,10 @@ class IngestQualityReport:
             "empty_chunk_rate": self.empty_chunk_rate,
             "duplicate_chunk_count": self.duplicate_chunk_count,
             "duplicate_chunk_rate": self.duplicate_chunk_rate,
+            "ocr_block_count": self.ocr_block_count,
+            "ocr_low_quality_block_count": self.ocr_low_quality_block_count,
+            "ocr_low_quality_rate": self.ocr_low_quality_rate,
+            "ocr_confidence_average": self.ocr_confidence_average,
             "quality_passed": self.quality_passed,
             "quality_failures": list(self.quality_failures),
         }
@@ -100,6 +108,19 @@ def calculate_ingest_quality(
             seen_content.add(normalized)
     duplicate_chunk_rate = _safe_rate(duplicate_chunk_count, fine_chunk_count)
 
+    ocr_blocks = [block for block in blocks if block.extraction_source == "ocr"]
+    ocr_block_count = len(ocr_blocks)
+    ocr_low_quality_block_count = sum(block.ocr_low_quality for block in ocr_blocks)
+    ocr_low_quality_rate = _safe_rate(ocr_low_quality_block_count, ocr_block_count)
+    ocr_confidences = [
+        block.ocr_confidence
+        for block in ocr_blocks
+        if block.ocr_confidence is not None
+    ]
+    ocr_confidence_average = (
+        sum(ocr_confidences) / len(ocr_confidences) if ocr_confidences else None
+    )
+
     failures: list[str] = []
     if not blocks:
         failures.append("no_source_blocks")
@@ -115,6 +136,8 @@ def calculate_ingest_quality(
             failures.append("empty_chunk_rate_above_target")
         if duplicate_chunk_rate >= MAX_DUPLICATE_CHUNK_RATE:
             failures.append("duplicate_chunk_rate_above_target")
+        if ocr_low_quality_block_count:
+            failures.append("ocr_low_quality")
 
     return IngestQualityReport(
         source_block_count=source_block_count,
@@ -126,6 +149,10 @@ def calculate_ingest_quality(
         empty_chunk_rate=empty_chunk_rate,
         duplicate_chunk_count=duplicate_chunk_count,
         duplicate_chunk_rate=duplicate_chunk_rate,
+        ocr_block_count=ocr_block_count,
+        ocr_low_quality_block_count=ocr_low_quality_block_count,
+        ocr_low_quality_rate=ocr_low_quality_rate,
+        ocr_confidence_average=ocr_confidence_average,
         quality_passed=not failures,
         quality_failures=tuple(failures),
     )

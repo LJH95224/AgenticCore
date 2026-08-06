@@ -322,6 +322,25 @@ def _step_split_structured(
     return chunks
 
 
+def _merge_extraction_metadata(
+    chunks: list[StructuredChunk],
+) -> tuple[str, float | None, bool]:
+    """合并一组 chunk 的来源与 OCR 质量信息。"""
+    sources = {chunk.extraction_source for chunk in chunks}
+    if len(sources) == 1:
+        extraction_source = sources.pop()
+    else:
+        extraction_source = "mixed"
+    confidences = [
+        chunk.ocr_confidence for chunk in chunks if chunk.ocr_confidence is not None
+    ]
+    return (
+        extraction_source,
+        min(confidences) if confidences else None,
+        any(chunk.ocr_low_quality for chunk in chunks),
+    )
+
+
 async def _step_table_description(
     fine_chunks: list[StructuredChunk],
     *,
@@ -344,6 +363,9 @@ async def _step_table_description(
     base_index = len(fine_chunks)
     for offset, desc in enumerate(descriptions):
         parent = fine_chunks[desc.parent_index]
+        extraction_source, ocr_confidence, ocr_low_quality = _merge_extraction_metadata(
+            [parent]
+        )
         parent_chunk_id_int = _make_chunk_id_int(document_id, parent.index)
         td_chunks.append(
             StructuredChunk(
@@ -356,6 +378,9 @@ async def _step_table_description(
                 position_index=parent.position_index,
                 parent_chunk_id=str(parent_chunk_id_int),
                 is_summary=False,
+                extraction_source=extraction_source,
+                ocr_confidence=ocr_confidence,
+                ocr_low_quality=ocr_low_quality,
             )
         )
     return td_chunks
@@ -393,6 +418,10 @@ async def _step_dual_layer_index(
     for offset, ci in enumerate(coarse_intermediates):
         coarse_idx = base_index + offset
         coarse_chunk_id_int = _make_chunk_id_int(document_id, coarse_idx)
+        source_chunks = [fine_chunks[i] for i in ci.parent_indices]
+        extraction_source, ocr_confidence, ocr_low_quality = _merge_extraction_metadata(
+            source_chunks
+        )
         coarse_chunks.append(
             StructuredChunk(
                 chunk_id=str(uuid.uuid4().hex),
@@ -405,6 +434,9 @@ async def _step_dual_layer_index(
                 position_index=fine_chunks[ci.parent_indices[0]].position_index,
                 parent_chunk_id=None,  # 粗 chunk 自身是 parent
                 is_summary=True,
+                extraction_source=extraction_source,
+                ocr_confidence=ocr_confidence,
+                ocr_low_quality=ocr_low_quality,
             )
         )
         # 回填子 chunk 的 parent_chunk_id
@@ -540,6 +572,9 @@ def _step_milvus_write_v2(
                     "chunk_index": chunk.index,
                     "ingested_at": _utc_now_iso(),
                     "content_truncated": content != chunk.content,
+                    "extraction_source": chunk.extraction_source,
+                    "ocr_confidence": chunk.ocr_confidence,
+                    "ocr_low_quality": chunk.ocr_low_quality,
                 },
                 "kb_id": str(kb.id),
                 # 新增字段
@@ -569,7 +604,10 @@ def _step_milvus_write_v2(
 
 
 async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
-    """Step 9: NER 实体抽取 → 写入 Neo4j（软失败）。"""
+    """Step 9: NER 实体抽取 → 写入 Neo4j（软失败）。
+
+    大文档按配置批次调度，避免一次性创建所有 chunk 的协程和请求。
+    """
     settings = get_settings()
     if settings.skip_ner:
         logger.warning("SKIP_NER=true 跳过实体抽取（共 %d chunks）", len(chunks))
@@ -580,6 +618,7 @@ async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
     sem = asyncio.Semaphore(NER_CONCURRENCY)
     total = len(chunks)
     completed = 0
+    batch_size = max(1, int(getattr(settings, "ingest_ner_batch_size", 32)))
 
     async def _safe_ner(idx: int, text: str) -> list[dict]:
         nonlocal completed
@@ -588,7 +627,7 @@ async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
                 result = await asyncio.wait_for(
                     run_ner(text), timeout=NER_SINGLE_TIMEOUT_SECONDS
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning("NER 超时（软失败） chunk_idx=%d", idx)
                 result = []
             except Exception as e:  # noqa: BLE001
@@ -599,15 +638,32 @@ async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
                 logger.info("NER 进度: %d/%d (%.0f%%)", completed, total, completed / total * 100)
             return result
 
-    try:
-        return await gather_with_timeout(
-            [_safe_ner(i, c.content) for i, c in enumerate(chunks)],
-            timeout_s=max(NER_SINGLE_TIMEOUT_SECONDS + 5, len(chunks) * NER_SINGLE_TIMEOUT_SECONDS / NER_CONCURRENCY + 5),
-            label="ingest_ner",
+    results: list[list[dict]] = [[] for _ in chunks]
+    for batch_start in range(0, total, batch_size):
+        batch_end = min(batch_start + batch_size, total)
+        batch_tasks = [
+            _safe_ner(i, chunks[i].content) for i in range(batch_start, batch_end)
+        ]
+        batch_timeout = max(
+            NER_SINGLE_TIMEOUT_SECONDS + 5,
+            (batch_end - batch_start) * NER_SINGLE_TIMEOUT_SECONDS / NER_CONCURRENCY + 5,
         )
-    except asyncio.TimeoutError:
-        logger.warning("NER 整组超时（软失败），返回空实体 chunks=%d", len(chunks))
-        return [[] for _ in chunks]
+        try:
+            batch_results = await gather_with_timeout(
+                batch_tasks,
+                timeout_s=batch_timeout,
+                label=f"ingest_ner_batch_{batch_start // batch_size + 1}",
+            )
+        except TimeoutError:
+            logger.warning(
+                "NER 批次超时（软失败），batch_start=%d batch_count=%d",
+                batch_start,
+                batch_end - batch_start,
+            )
+            continue
+        results[batch_start:batch_end] = batch_results
+
+    return results
 
 
 def _step_bm25_auto() -> None:

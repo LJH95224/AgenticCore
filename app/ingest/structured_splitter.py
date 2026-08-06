@@ -46,6 +46,9 @@ class StructuredChunk:
     position_index: int  # 文档内序号（取 chunk 首个 block 的）
     parent_chunk_id: str | None  # 父 chunk ID（双层索引用）
     is_summary: bool  # 是否为摘要 chunk（双层索引用）
+    extraction_source: Literal["native", "ocr", "mixed"] = "native"
+    ocr_confidence: float | None = None
+    ocr_low_quality: bool = False
 
 
 def _make_chunk_id() -> str:
@@ -298,6 +301,14 @@ def _make_chunk(
     best_heading_path = max(
         (b.heading_path for b in blocks), key=lambda hp: len(hp)
     )
+    extraction_sources = {b.extraction_source for b in blocks}
+    if len(extraction_sources) == 1:
+        extraction_source = extraction_sources.pop()
+    else:
+        extraction_source = "mixed"
+    ocr_confidences = [
+        b.ocr_confidence for b in blocks if b.ocr_confidence is not None
+    ]
 
     return StructuredChunk(
         chunk_id=_make_chunk_id(),
@@ -309,6 +320,9 @@ def _make_chunk(
         position_index=first.position_index,
         parent_chunk_id=None,
         is_summary=False,
+        extraction_source=extraction_source,
+        ocr_confidence=(min(ocr_confidences) if ocr_confidences else None),
+        ocr_low_quality=any(b.ocr_low_quality for b in blocks),
     )
 
 
@@ -376,6 +390,9 @@ def _split_paragraphs(
                         position_index=block.position_index,
                         parent_chunk_id=None,
                         is_summary=False,
+                        extraction_source=block.extraction_source,
+                        ocr_confidence=block.ocr_confidence,
+                        ocr_low_quality=block.ocr_low_quality,
                     )
                 )
                 chunk_index += 1
