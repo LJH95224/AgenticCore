@@ -299,6 +299,38 @@ async def test_main_happy_path(patched_resources, patched_pipeline):
     assert mock_resources.neo4j.session.called
 
 
+async def test_main_persists_ingest_quality_report(patched_resources, patched_pipeline):
+    """入库完成时返回并持久化解析/切片质量报告。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    file_record = _make_file(file_id, kb_id)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    quality = result["ingest_quality"]
+    assert quality["source_block_count"] == 2
+    assert quality["fine_chunk_count"] == result["fine_chunk_count"]
+    assert quality["empty_chunk_count"] == 0
+
+    quality_updates = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        if any(getattr(key, "key", None) == "doc_metadata" for key in values):
+            quality_updates.append(values)
+
+    assert quality_updates
+    doc_metadata = next(
+        value.value
+        for key, value in quality_updates[-1].items()
+        if getattr(key, "key", None) == "doc_metadata"
+    )
+    assert doc_metadata["_ingest_quality"] == quality
+
+
 async def test_main_load_file_record_not_found(patched_resources):
     """file_id 不存在 → raise ValueError → 不可重试。"""
     mock_resources, mock_db, mock_result = patched_resources

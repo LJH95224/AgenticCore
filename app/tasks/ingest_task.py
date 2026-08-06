@@ -42,6 +42,7 @@ from app.core.async_utils import gather_with_timeout
 from app.core.config import get_settings
 from app.ingest.doc_metadata import DocMetadata, extract_doc_metadata
 from app.ingest.dual_layer import CoarseChunk, generate_coarse_chunks
+from app.ingest.ingest_quality import calculate_ingest_quality
 from app.ingest.parser import ParseError, StructuredBlock, parse_document_structured
 from app.ingest.structured_splitter import StructuredChunk, split_structured_blocks
 from app.ingest.table_description import TableDescription, generate_table_descriptions
@@ -150,6 +151,7 @@ async def _set_progress(
     entity_count: int | None = None,
     completed_at: datetime | None = None,
     error_message: str | None = None,
+    doc_metadata: dict | None = None,
 ) -> None:
     """更新 kb_files 行的进度字段。"""
     values: dict = {"progress": progress}
@@ -163,6 +165,8 @@ async def _set_progress(
         values["completed_at"] = completed_at
     if error_message is not None:
         values["error_message"] = error_message[:2000]
+    if doc_metadata is not None:
+        values["doc_metadata"] = doc_metadata
 
     async with resources.db() as session:
         await session.execute(
@@ -658,8 +662,30 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
         await _set_progress(resources, file_id, progress=PROGRESS_SUMMARY)
 
         # Step 6: 文档元数据提取（IDP-05）—— 软失败：失败时 doc_metadata 留空
-        await _step_doc_metadata(resources, file_record=file_record, blocks=blocks)
-        await _set_progress(resources, file_id, progress=PROGRESS_DOC_META)
+        metadata_result = await _step_doc_metadata(
+            resources, file_record=file_record, blocks=blocks
+        )
+
+        # 质量报告只观察和记录，不因单个文档超门槛而阻断主链路。
+        quality_report = calculate_ingest_quality(blocks, fine_chunks)
+        if not quality_report.quality_passed:
+            logger.warning(
+                "入库质量指标未达标 file_id=%s failures=%s",
+                file_id,
+                ",".join(quality_report.quality_failures),
+            )
+        quality_metadata = dict(
+            metadata_result.to_dict()
+            if metadata_result is not None
+            else (file_record.doc_metadata or {})
+        )
+        quality_metadata["_ingest_quality"] = quality_report.to_dict()
+        await _set_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_DOC_META,
+            doc_metadata=quality_metadata,
+        )
 
         # 合并三类 chunk 后续 embedding / Milvus / NER 步骤共用此列表
         # 顺序：fine（含已回填 parent_chunk_id）→ table_description → coarse
@@ -736,6 +762,7 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             "coarse_chunk_count": len(coarse_chunks),
             "entity_count": written_entity_count,
             "block_types": list({c.block_type for c in chunks}),
+            "ingest_quality": quality_report.to_dict(),
             "status": FILE_STATUS_COMPLETED,
         }
 
