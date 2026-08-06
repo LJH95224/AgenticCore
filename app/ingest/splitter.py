@@ -46,19 +46,23 @@ class Chunk:
 
 
 def _build_token_len_fn():
-    """构造 tiktoken 长度函数；导入失败时退化为 len(text)。
+    """构造 tiktoken 长度函数；导入或资源不可用时退化为 len(text)。
 
     生产场景必须用 tiktoken（中文 1 字 ≈ 0.5~0.7 token，用 len 会切得太小）；
     单测 / 无 tiktoken 环境退化到 len 以保证可跑。
     """
     try:
         import tiktoken
-    except ImportError:
-        logger.warning("tiktoken 未安装，切片长度退化为 len(text)；生产环境必须装")
-        return len
 
-    # cl100k_base 是 GPT-3.5/4 / 大部分 OpenAI 兼容模型的默认 tokenizer
-    encoding = tiktoken.get_encoding("cl100k_base")
+        # tokenizer 资源未缓存时，get_encoding 也可能触发外部访问并失败。
+        encoding = tiktoken.get_encoding("cl100k_base")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "tiktoken 不可用，切片长度退化为 len(text)；生产环境必须预置 tokenizer "
+            "err_type=%s",
+            type(exc).__name__,
+        )
+        return len
 
     def _len(text: str) -> int:
         return len(encoding.encode(text))

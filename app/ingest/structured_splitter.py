@@ -63,7 +63,7 @@ _TOKEN_LEN_FN = None
 
 
 def _get_token_len_fn():
-    """构造 tiktoken 长度函数；导入失败时退化为 len(text)。"""
+    """构造 tiktoken 长度函数；导入或资源不可用时退化为 len(text)。"""
     global _TOKEN_LEN_FN
     if _TOKEN_LEN_FN is not None:
         return _TOKEN_LEN_FN
@@ -77,8 +77,11 @@ def _get_token_len_fn():
             return len(encoding.encode(text))
 
         _TOKEN_LEN_FN = _len
-    except ImportError:
-        logger.warning("tiktoken 未安装，切片长度退化为 len(text)")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "tiktoken 不可用，切片长度退化为 len(text) err_type=%s",
+            type(exc).__name__,
+        )
         _TOKEN_LEN_FN = len
 
     return _TOKEN_LEN_FN

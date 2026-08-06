@@ -270,7 +270,7 @@ def _parse_pdf_structured(
                 for lvl in list(current_heading_levels.keys()):
                     if lvl >= heading_level:
                         del current_heading_levels[lvl]
-                current_heading_levels[heading_level] = text
+                current_heading_levels[heading_level] = raw_block.text
                 # 重建 heading_path
                 current_heading_path = [
                     current_heading_levels[lvl]
