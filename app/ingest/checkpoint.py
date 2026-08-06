@@ -1,8 +1,8 @@
 """入库阶段检查点。
 
-检查点只保存阶段元数据，不保存原始文本、向量或模型输出，避免把大文档复制进
-``kb_files.doc_metadata``。任务重启时可以据此识别可重放边界，并让外存清理后的
-重试保持幂等。
+检查点 JSONB 只保存阶段元数据和外存引用，原始文本、向量及模型输出保存在文件
+旁路的阶段产物中，避免把大文档复制进 ``kb_files.doc_metadata``。任务重启时可以
+据此识别可重放边界，并让外存清理后的重试保持幂等。
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ INGEST_STAGE_ORDER = (
 )
 
 _REPLAYABLE_STAGE_LIMIT = INGEST_STAGE_EMBEDDED
+_REUSABLE_POST_EMBEDDED_ARTIFACTS = frozenset({INGEST_STAGE_NER})
 
 
 def _utc_now_iso() -> str:
@@ -109,8 +110,9 @@ def record_ingest_stage(
     *,
     run_id: str | None = None,
     artifact: Mapping | None = None,
+    clear_artifact: bool = False,
 ) -> dict:
-    """记录一个已完成阶段及可选中间产物引用，重复记录不会产生重复项。"""
+    """记录阶段及产物引用；必要时清理该阶段的旧产物引用。"""
     if stage not in INGEST_STAGE_ORDER:
         raise ValueError(f"未知入库阶段: {stage}")
 
@@ -122,6 +124,8 @@ def record_ingest_stage(
     ordered_completed = [stage_name for stage_name in INGEST_STAGE_ORDER if stage_name in completed]
     last_completed_stage = ordered_completed[-1]
     artifacts = dict(checkpoint["artifacts"])
+    if clear_artifact:
+        artifacts.pop(stage, None)
     if artifact is not None:
         artifacts[stage] = dict(artifact)
 
@@ -151,7 +155,7 @@ def reset_after_external_cleanup(doc_metadata: Mapping | None) -> dict:
     replayable_artifacts = {
         stage: reference
         for stage, reference in checkpoint["artifacts"].items()
-        if stage in replayable
+        if stage in replayable or stage in _REUSABLE_POST_EMBEDDED_ARTIFACTS
     }
     metadata[INGEST_CHECKPOINT_KEY] = {
         "version": INGEST_CHECKPOINT_VERSION,

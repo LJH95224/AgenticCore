@@ -27,6 +27,7 @@ from app.ingest.checkpoint import (
     INGEST_STAGE_DOC_METADATA,
     INGEST_STAGE_DUAL_LAYER,
     INGEST_STAGE_EMBEDDED,
+    INGEST_STAGE_NER,
     INGEST_STAGE_PARSED,
     INGEST_STAGE_SPLIT,
     INGEST_STAGE_TABLE_DESCRIPTION,
@@ -347,6 +348,137 @@ async def test_main_persists_ner_batch_status(patched_resources, patched_pipelin
 
     assert ner_metadata
     assert ner_metadata[-1]["status"] == "soft_failed"
+
+
+@pytest.mark.asyncio
+async def test_main_persists_ner_snapshot_when_batch_succeeds(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """NER 全批次成功时应保存绑定双层索引输入的阶段产物。"""
+    mock_resources, mock_db, mock_result = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    async def fake_ner(chunks):
+        from app.tasks.ingest_task import NERBatchResult
+
+        return NERBatchResult(
+            [[{"name": "北京", "type": "LOCATION"}] for _ in chunks],
+            status="success",
+        )
+
+    monkeypatch.setattr(ingest_task, "_step_ner", fake_ner)
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    checkpoints = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) == "doc_metadata" and isinstance(value.value, dict):
+                checkpoints.append(read_ingest_checkpoint(value.value))
+    reference = checkpoints[-1]["artifacts"][INGEST_STAGE_NER]
+    payload = IngestArtifactStore(
+        source, run_id=checkpoints[-1]["run_id"]
+    ).read_json(reference)
+
+    assert payload["status"] == "success"
+    assert payload["chunk_entities"]
+    assert payload["chunk_entities"][0][0]["name"] == "北京"
+
+
+@pytest.mark.asyncio
+async def test_main_reuses_ner_snapshot_when_fine_chunks_match(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """重试时细粒度切片一致且 NER 成功快照存在，应跳过 NER 调用。"""
+    mock_resources, mock_db, mock_result = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+    blocks = [
+        StructuredBlock(
+            block_id="ner-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="ner-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    table_ref = store.write_json(
+        "table_description", {"fine_chunks": serialize_chunks(chunks), "td_chunks": []}
+    )
+    dual_ref = store.write_json(
+        "dual_layer",
+        {
+            "input_fine_chunks": serialize_chunks(chunks),
+            "fine_chunks": serialize_chunks(chunks),
+            "td_chunks": [],
+            "coarse_chunks": [],
+        },
+    )
+    ner_ref = store.write_json(
+        "ner",
+        {
+            "status": "success",
+            "dual_artifact": dual_ref,
+            "fine_chunks": serialize_chunks(chunks),
+            "chunk_entities": [[{"name": "北京", "type": "LOCATION"}]],
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_SPLIT, artifact=split_ref)
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_TABLE_DESCRIPTION, artifact=table_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_DUAL_LAYER, artifact=dual_ref)
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_NER, artifact=ner_ref)
+    file_record.doc_metadata = metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+    ner_mock = AsyncMock()
+    monkeypatch.setattr(ingest_task, "_step_ner", ner_mock)
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    ner_mock.assert_not_awaited()
+    assert result["entity_count"] == 1
 
 
 async def test_main_persists_ingest_quality_report(patched_resources, patched_pipeline):

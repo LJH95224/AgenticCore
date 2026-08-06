@@ -127,15 +127,16 @@ def _parse_entities(content: str) -> list[dict]:
 
 
 async def run_ner(text: str) -> NERResult:
-    """对单段文本做 NER，返回 [{"name":..., "type":...}, ...] 已去重。
+    """对单段文本做 NER，返回列表兼容结果及 success/soft_failed 状态。
 
-    异常或解析失败时返回 []，**不抛错**（NER 失败不应阻断入库主链路）。
+    异常或解析失败时返回 ``status="soft_failed"`` 的空列表，**不抛错**
+    （NER 失败不应阻断入库主链路）。
 
     Args:
         text: 输入文本（建议每次传一个 chunk，控制在 800 字符以内）
 
     Returns:
-        实体列表；空列表表示无实体或抽取失败
+        ``NERResult``；空列表且 status=success 表示无实体，soft_failed 表示抽取失败。
     """
     if not text or not text.strip():
         return NERResult(status="success")

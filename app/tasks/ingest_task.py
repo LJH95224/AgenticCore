@@ -351,6 +351,55 @@ def _restore_doc_metadata(
         return None, None
 
 
+def _restore_ner_entities(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    *,
+    dual_artifact: dict[str, Any] | None,
+    fine_chunks: list[StructuredChunk],
+) -> tuple[NERBatchResult | None, dict[str, Any] | None]:
+    """仅恢复绑定双层索引输入且完整成功的 NER 产物。"""
+    payload = _read_stage_artifact(store, checkpoint, INGEST_STAGE_NER)
+    reference = checkpoint.get("artifacts", {}).get(INGEST_STAGE_NER)
+    if not isinstance(payload, dict) or not isinstance(reference, dict):
+        return None, None
+    try:
+        if payload.get("status") != "success":
+            raise IngestArtifactError("NER 阶段产物不是完整成功结果")
+        if payload.get("dual_artifact") != dual_artifact:
+            raise IngestArtifactError("NER 阶段输入双层索引快照不一致")
+        restored_chunks = deserialize_chunks(payload.get("fine_chunks"))
+        if serialize_chunks(restored_chunks) != serialize_chunks(fine_chunks):
+            raise IngestArtifactError("NER 阶段输入切片快照不一致")
+
+        raw_entities = payload.get("chunk_entities")
+        if not isinstance(raw_entities, list) or len(raw_entities) != len(fine_chunks):
+            raise IngestArtifactError("NER 阶段实体数量与切片数量不一致")
+        chunk_entities: list[list[dict]] = []
+        for raw_chunk_entities in raw_entities:
+            if not isinstance(raw_chunk_entities, list):
+                raise IngestArtifactError("NER 阶段实体列表格式无效")
+            entities: list[dict] = []
+            for entity in raw_chunk_entities:
+                if not isinstance(entity, dict):
+                    raise IngestArtifactError("NER 阶段实体格式无效")
+                name = entity.get("name")
+                entity_type = entity.get("type")
+                if not isinstance(name, str) or not name.strip():
+                    raise IngestArtifactError("NER 阶段实体名称无效")
+                if not isinstance(entity_type, str) or not entity_type.strip():
+                    raise IngestArtifactError("NER 阶段实体类型无效")
+                entities.append({"name": name, "type": entity_type})
+            chunk_entities.append(entities)
+        return NERBatchResult(chunk_entities, status="success"), reference
+    except (IngestArtifactError, TypeError, ValueError) as exc:
+        logger.warning(
+            "NER 阶段产物不可复用，将重新抽取 error_type=%s",
+            type(exc).__name__,
+        )
+        return None, None
+
+
 async def _load_file_record(
     resources: TaskResources, file_id: uuid.UUID
 ) -> tuple[KbFile, KnowledgeBase]:
@@ -1243,7 +1292,28 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
 
         # Step 9: NER —— 仅对 fine_chunks 跑（粗粒度摘要 + 表格描述都是合成文本，
         # 不应抽出新实体）。给 td/coarse 补空 entities 列表，对齐 zip 长度。
-        ner_result = await _step_ner(fine_chunks)
+        ner_result: NERBatchResult | None = None
+        ner_artifact: dict[str, Any] | None = None
+        if can_resume:
+            ner_result, ner_artifact = _restore_ner_entities(
+                artifact_store,
+                checkpoint,
+                dual_artifact=dual_artifact,
+                fine_chunks=fine_chunks,
+            )
+        if ner_result is None:
+            ner_result = await _step_ner(fine_chunks)
+            if getattr(ner_result, "status", "unknown") == "success":
+                ner_artifact = _write_stage_artifact(
+                    artifact_store,
+                    INGEST_STAGE_NER,
+                    {
+                        "status": "success",
+                        "dual_artifact": dual_artifact,
+                        "fine_chunks": serialize_chunks(fine_chunks),
+                        "chunk_entities": [list(entities) for entities in ner_result],
+                    },
+                )
         chunk_entities_fine = [list(entities) for entities in ner_result]
         entity_count_total = sum(len(es) for es in chunk_entities_fine)
         chunk_entities = (
@@ -1259,6 +1329,8 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             ner_metadata,
             INGEST_STAGE_NER,
             run_id=run_id,
+            artifact=ner_artifact,
+            clear_artifact=ner_artifact is None,
         )
 
         # Step 8: Milvus V2 写入（携带 entity_tags + 结构元数据 + parent_chunk_id + is_summary）

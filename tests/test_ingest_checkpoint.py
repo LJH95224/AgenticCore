@@ -8,6 +8,7 @@ from app.ingest.checkpoint import (
     INGEST_CHECKPOINT_KEY,
     INGEST_STAGE_COMPLETED,
     INGEST_STAGE_EMBEDDED,
+    INGEST_STAGE_NER,
     INGEST_STAGE_PARSED,
     can_resume_ingest,
     has_completed_stage,
@@ -92,3 +93,40 @@ def test_record_stage_persists_artifact_refs_and_reset_filters_later_stages():
         INGEST_STAGE_PARSED: parsed_ref,
         INGEST_STAGE_EMBEDDED: embedded_ref,
     }
+
+
+def test_reset_preserves_successful_ner_artifact_for_pure_stage_reuse():
+    """外存清理后保留成功 NER 产物，但不把 NER 标为已完成阶段。"""
+    parsed_ref = {"version": "p1-v1", "path": ".ingest/run-1/parsed.json"}
+    embedded_ref = {"version": "p1-v1", "path": ".ingest/run-1/embedded.json"}
+    ner_ref = {"version": "p1-v1", "path": ".ingest/run-1/ner.json"}
+
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_EMBEDDED, artifact=embedded_ref)
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_NER, artifact=ner_ref)
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_COMPLETED)
+
+    reset = reset_after_external_cleanup(metadata)
+    checkpoint = read_ingest_checkpoint(reset)
+
+    assert checkpoint["completed_stages"] == [
+        INGEST_STAGE_PARSED,
+        INGEST_STAGE_EMBEDDED,
+    ]
+    assert checkpoint["artifacts"][INGEST_STAGE_NER] == ner_ref
+
+
+def test_record_ingest_stage_can_clear_stale_artifact():
+    """新一轮软失败时可以清掉上一轮成功阶段的旧产物。"""
+    ner_ref = {"version": "p1-v1", "path": ".ingest/run-1/ner.json"}
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_NER, run_id="run-1", artifact=ner_ref
+    )
+
+    cleared = record_ingest_stage(
+        metadata, INGEST_STAGE_NER, clear_artifact=True
+    )
+
+    assert INGEST_STAGE_NER not in read_ingest_checkpoint(cleared)["artifacts"]
