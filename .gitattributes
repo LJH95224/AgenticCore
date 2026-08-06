@@ -1,0 +1,2 @@
+# 固定评估资产必须保持 LF，确保跨平台字节指纹与生成器一致。
+data/evaluation/p0_baseline_v1.json text eol=lf
