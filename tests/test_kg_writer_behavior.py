@@ -179,7 +179,25 @@ class TestUpsertEntity:
             "type": "LOCATION",
             "document_id": "doc-1",
             "kb_id": "kb-1",
+            "aliases": [],
         }
+
+    @pytest.mark.asyncio
+    async def test_persists_explicit_aliases(self, _set_neo4j_database):
+        """Entity aliases 必须作为参数化数组写入，不能拼接到 Cypher。"""
+        _set_neo4j_database()
+        driver = _MockDriver(single_record={"name": "北京", "type": "LOCATION"})
+
+        await upsert_entity(
+            driver,
+            name="北京",
+            entity_type="LOCATION",
+            document_id="doc-1",
+            kb_id="kb-1",
+            aliases=["北京市"],
+        )
+
+        assert driver.run_calls[0][1]["aliases"] == ["北京市"]
 
     @pytest.mark.asyncio
     async def test_same_name_different_type_are_separate_params(

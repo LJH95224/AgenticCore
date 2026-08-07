@@ -99,6 +99,8 @@ async def hybrid_search(
     reranker_enable: bool = True,
     similarity_threshold: float | None = None,
     bm25_enable: bool | None = None,
+    rrf_k: int | None = None,
+    rerank_top_n: int | None = None,
 ) -> list[HybridSearchResult]:
     """混合检索：稠密向量 + BM25 + RRF 融合。
 
@@ -112,12 +114,20 @@ async def hybrid_search(
         similarity_threshold: 运行时覆盖 Reranker 过滤阈值；
             不传则用 reranker 实例的默认值（settings.reranker_similarity_threshold）
         bm25_enable: 运行时覆盖 BM25 开关；不传则使用 settings.bm25_enable
+        rrf_k: 运行时覆盖 RRF 融合常数；不传则使用 Settings 配置
+        rerank_top_n: 送入 Reranker 的候选数量；不传则使用 Settings 配置
 
     Returns:
         HybridSearchResult 列表，按融合分数降序
     """
     settings = get_settings()
     effective_bm25_enable = settings.bm25_enable if bm25_enable is None else bm25_enable
+    effective_rrf_k = max(1, int(rrf_k if rrf_k is not None else settings.rrf_k))
+    configured_rerank_top_n = (
+        rerank_top_n
+        if rerank_top_n is not None
+        else getattr(settings, "rerank_top_n", 30)
+    )
     current_role = get_current_role()
     current_kb_ids = get_current_kb_ids()
 
@@ -205,7 +215,7 @@ async def hybrid_search(
                 filter_expr=filter_expr,
                 output_fields=output_fields,
                 bm25_enable=effective_bm25_enable,
-                rrf_k=settings.rrf_k,
+                rrf_k=effective_rrf_k,
                 timeout_s=settings.milvus_search_timeout_s,
             )
             all_results.extend(results)
@@ -260,7 +270,8 @@ async def hybrid_search(
 
     # 合并重排（按 score 降序）
     all_results.sort(key=lambda r: r.score, reverse=True)
-    merged = all_results[:top_k * 2]  # 取 2×top_k 候选，留给 Reranker 精排
+    candidate_top_n = max(top_k, min(max(1, int(configured_rerank_top_n)), 100))
+    merged = all_results[:candidate_top_n]
 
     logger.info(
         "hybrid_search: 跨 %d collection 合并后命中 %d 条（候选集）",

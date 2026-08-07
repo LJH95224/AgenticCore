@@ -42,10 +42,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx  # noqa: E402
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+from app.core.logging import setup_logging  # noqa: E402
+
+setup_logging(debug=False)
 logger = logging.getLogger("v2_smoke")
 
 BASE_URL = os.getenv("SMOKE_BASE_URL", "http://127.0.0.1:8000")

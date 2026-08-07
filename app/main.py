@@ -5,7 +5,7 @@
 
 设计说明：
 - 使用 lifespan 替代已废弃的 on_event 钩子，集中管理资源生命周期。
-- 启动时 create_all 建表（仅包含已显式导入的模型）。
+- 开发/测试启动时 create_all 建表（仅包含已显式导入的模型）；生产/预发布由 Alembic 预先完成迁移。
   按新版 PRD，knowledge_chunks 由 Milvus 管理（详见 §3.5），不在 PostgreSQL 建表。
 - 3.5 阶段：lifespan 启动时初始化 Milvus（连接 + 幂等建库 + load），关闭时释放。
 - 3.6 阶段：lifespan 启动时初始化 Neo4j（连接 + 验证 + 幂等建约束），关闭时释放。
@@ -21,7 +21,7 @@ from sqlalchemy import bindparam, text
 
 from app.api.exceptions import register_exception_handlers
 from app.api.v2.router import router as v2_router
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.logging import setup_logging
 from app.db.session import engine, ensure_database_schema
 from app.kg import close_neo4j, init_neo4j
@@ -39,6 +39,8 @@ from app.models.base import Base
 from app.rag import close_milvus, init_milvus
 
 logger = logging.getLogger(__name__)
+
+_FORMAL_ALEMBIC_ONLY_ENVS = frozenset({"production", "prod", "staging"})
 
 
 _V2_COMPAT_COLUMNS: dict[str, dict[str, str]] = {
@@ -58,6 +60,24 @@ _V2_COMPAT_COLUMNS: dict[str, dict[str, str]] = {
         "cleanup_retry_count": "INTEGER DEFAULT 0 NOT NULL",
     },
 }
+
+
+def _should_bootstrap_database(settings: Settings) -> bool:
+    """判断是否允许应用启动期创建或补齐 PostgreSQL 表结构。
+
+    开发和测试保留 create_all 兜底；正式/预发布环境必须在应用启动前完成
+    `alembic upgrade head`，避免服务进程隐式修改数据库结构。
+    """
+    app_env = settings.app_env.strip().lower()
+    if (
+        app_env in _FORMAL_ALEMBIC_ONLY_ENVS
+        and settings.database_bootstrap_mode != "alembic_only"
+    ):
+        raise RuntimeError(
+            "正式环境必须设置 DATABASE_BOOTSTRAP_MODE=alembic_only，"
+            "并在启动前执行 alembic upgrade head"
+        )
+    return settings.database_bootstrap_mode == "create_all"
 
 
 def _build_v2_compat_alter_sql(existing: dict[str, set[str]]) -> list[str]:
@@ -169,12 +189,17 @@ async def lifespan(app: FastAPI):
 
     logger.info("应用启动 env=%s debug=%s", settings.app_env, settings.app_debug)
 
-    # 启动时建表（开发态兜底，新部署应优先 `alembic upgrade head`）
-    # 详见 README.md §2.5 与 _create_all_with_retry / _ensure_v2_compat_columns 注释
-    # 带 PG 启动期重试，规避 docker compose 刚拉起 PG 还在 startup recovery 的窗口
-    await _create_all_with_retry()
-    await _ensure_v2_compat_columns()
-    logger.info("数据库表初始化完成")
+    if _should_bootstrap_database(settings):
+        # 开发态兜底；正式环境必须先由部署流程执行 alembic upgrade head。
+        # 带 PG 启动期重试，规避 docker compose 刚拉起 PG 还在 startup recovery 的窗口。
+        await _create_all_with_retry()
+        await _ensure_v2_compat_columns()
+        logger.info("数据库表初始化完成 mode=%s", settings.database_bootstrap_mode)
+    else:
+        logger.info(
+            "跳过启动期数据库建表与兼容补列 mode=%s，请确认已执行 alembic upgrade head",
+            settings.database_bootstrap_mode,
+        )
 
     # Milvus 初始化（同步调用，启动期 < 1s 可接受）
     # 失败会抛 RuntimeError，应用直接挂掉 —— 这是符合 fail-fast 原则的

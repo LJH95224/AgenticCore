@@ -10,6 +10,7 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
 from app.agent.runner import (
+    _SYSTEM_PROMPT,
     AgentDone,
     AgentTextChunk,
     AgentToolEnd,
@@ -209,6 +210,13 @@ def test_history_dict_to_message_conversion():
     assert _dict_to_message({"role": "unknown", "content": "x"}) is None
 
 
+def test_system_prompt_requires_minimal_tool_arguments():
+    """系统提示词应明确要求省略未使用的可选参数并限制关键范围。"""
+    assert "空字符串或空列表" in _SYSTEM_PROMPT
+    assert "top_k" in _SYSTEM_PROMPT and "1 到 50" in _SYSTEM_PROMPT
+    assert "max_hops" in _SYSTEM_PROMPT and "1 到 5" in _SYSTEM_PROMPT
+
+
 def test_history_assistant_with_tool_calls():
     """历史里的 assistant + tool_calls 应正确转换。"""
     from app.agent.runner import _dict_to_message
@@ -249,4 +257,37 @@ async def test_runner_emits_tool_start_for_complete_ai_message():
     assert len(starts) == 1
     assert starts[0].tool == "mock_weather_parser"
     assert starts[0].args == {"x": 1}
+
+
+@pytest.mark.asyncio
+async def test_runner_emits_done_after_agent_total_timeout(monkeypatch):
+    """Agent 总超时后仍需发出降级文本和 done，避免会话无法落库。"""
+    import asyncio
+
+    class _SlowGraph:
+        def astream(self, *_args, **_kwargs):
+            async def gen():
+                await asyncio.sleep(1)
+                yield ("messages", (_make_text_chunk("不应到达"), {}))
+
+            return gen()
+
+    monkeypatch.setattr("app.agent.runner.get_compiled_graph", lambda: _SlowGraph())
+    monkeypatch.setattr(
+        "app.agent.runner.get_settings",
+        lambda: type(
+            "S",
+            (),
+            {
+                "agent_max_iterations": 2,
+                "agent_max_tool_calls": 2,
+                "agent_total_timeout_s": 0.01,
+            },
+        )(),
+    )
+
+    out = [e async for e in run_stream(uuid.uuid4(), "超时测试")]
+
+    assert isinstance(out[-1], AgentDone)
+    assert "超时" in out[-1].final_content
 

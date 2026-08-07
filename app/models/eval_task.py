@@ -18,7 +18,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
 
-
 # 评估任务状态
 EVAL_STATUS_PENDING = "pending"
 EVAL_STATUS_PROCESSING = "processing"
@@ -114,6 +113,7 @@ class EvalTask(Base):
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
+        index=True,
         comment="创建时间",
     )
 

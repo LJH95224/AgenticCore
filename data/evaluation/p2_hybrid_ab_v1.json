@@ -1,0 +1,87 @@
+{
+  "schema_version": "1.0",
+  "experiment_id": "p2-hybrid-rag-v1",
+  "description": "固定 P0 数据集上的 Hybrid RAG 单变量参数实验计划",
+  "dataset": "data/evaluation/p0_baseline_v1.json",
+  "baseline": {
+    "mode": "hybrid",
+    "retrieval_options": {
+      "top_k": 5,
+      "bm25_enable": true,
+      "reranker_enable": true,
+      "enable_graph_rag": false,
+      "query_rewrite": "none",
+      "similarity_threshold": 0.3,
+      "rrf_k": 60,
+      "rerank_top_n": 30
+    }
+  },
+  "variants": [
+    {
+      "id": "bm25-off",
+      "label": "关闭 BM25",
+      "parameter": "bm25_enable",
+      "value": false
+    },
+    {
+      "id": "reranker-off",
+      "label": "关闭 Reranker",
+      "parameter": "reranker_enable",
+      "value": false
+    },
+    {
+      "id": "top-k-10",
+      "label": "top_k=10",
+      "parameter": "top_k",
+      "value": 10
+    },
+    {
+      "id": "rrf-k-30",
+      "label": "RRF k=30",
+      "parameter": "rrf_k",
+      "value": 30
+    },
+    {
+      "id": "rrf-k-90",
+      "label": "RRF k=90",
+      "parameter": "rrf_k",
+      "value": 90
+    },
+    {
+      "id": "rerank-top-n-10",
+      "label": "Reranker 候选数=10",
+      "parameter": "rerank_top_n",
+      "value": 10
+    },
+    {
+      "id": "rerank-top-n-60",
+      "label": "Reranker 候选数=60",
+      "parameter": "rerank_top_n",
+      "value": 60
+    },
+    {
+      "id": "threshold-0-2",
+      "label": "相似度阈值=0.2",
+      "parameter": "similarity_threshold",
+      "value": 0.2
+    },
+    {
+      "id": "threshold-0-4",
+      "label": "相似度阈值=0.4",
+      "parameter": "similarity_threshold",
+      "value": 0.4
+    },
+    {
+      "id": "query-rewrite-hyde",
+      "label": "Query Rewrite=hyde",
+      "parameter": "query_rewrite",
+      "value": "hyde"
+    },
+    {
+      "id": "query-rewrite-multi-query",
+      "label": "Query Rewrite=multi_query",
+      "parameter": "query_rewrite",
+      "value": "multi_query"
+    }
+  ]
+}

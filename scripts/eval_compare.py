@@ -14,6 +14,7 @@ import logging
 import subprocess
 import sys
 import time
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,14 @@ sys.path.insert(0, str(ROOT))
 
 from app.agent.authorization import authorize_agent_request  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
+from app.core.logging import setup_logging  # noqa: E402
+from app.evaluation.ab_experiment import (  # noqa: E402
+    ABExperimentPlan,
+    ABExperimentSpec,
+    build_experiment_manifest,
+    expand_ab_plan,
+    load_ab_plan,
+)
 from app.evaluation.dataset import (  # noqa: E402
     EvaluationDataset,
     dataset_fingerprint,
@@ -73,6 +82,57 @@ MODE_CONFIG: dict[str, dict[str, Any]] = {
     },
     "agent": {"label": "真实 Agent SSE", "retrieval_options": None},
 }
+
+_DEFAULT_EVAL_SET = ROOT / "data" / "evaluation" / "p0_baseline_v1.json"
+_DEFAULT_MODES = "vector,hybrid,hybrid_graph,agent"
+
+
+def _repo_path(value: str | Path) -> Path:
+    """将命令行相对路径按仓库根目录解释，避免依赖当前 shell 目录。"""
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
+
+
+def _resolve_experiment_dataset(
+    *,
+    config_path: Path,
+    plan: ABExperimentPlan,
+    cli_eval_set: str | None,
+) -> Path:
+    """解析 AB 计划绑定的数据集，并拒绝显式传入的其他数据集。"""
+    configured = _repo_path(plan.dataset) if plan.dataset else None
+    selected = _repo_path(cli_eval_set) if cli_eval_set else configured
+    if selected is None:
+        selected = _DEFAULT_EVAL_SET
+    if configured is not None and selected.resolve() != configured.resolve():
+        raise ValueError(
+            "AB 实验计划绑定了固定评估集，不能通过 --eval-set 替换："
+            f"{configured}（配置文件：{config_path}）"
+        )
+    return selected
+
+
+def _mode_spec(mode: str) -> ABExperimentSpec:
+    """将旧的 --modes 配置转成统一的执行快照。"""
+    config = MODE_CONFIG[mode]
+    return ABExperimentSpec(
+        variant_id=mode,
+        label=config["label"],
+        mode=mode,
+        is_baseline=mode == "vector",
+        retrieval_options=deepcopy(config["retrieval_options"] or {}),
+    )
+
+
+def _variant_metadata(spec: ABExperimentSpec) -> dict[str, Any]:
+    """提取结果中需要重复记录的 variant 标识，便于单文件分析。"""
+    return {
+        "variant_id": spec.variant_id,
+        "label": spec.label,
+        "is_baseline": spec.is_baseline,
+        "variable": spec.variable,
+        "value": spec.value,
+    }
 
 
 def _git(command: list[str]) -> str | None:
@@ -223,8 +283,16 @@ async def _run_rag(
     mode: str,
     timeout_s: int,
     interval_s: float,
+    *,
+    retrieval_options: dict[str, Any] | None = None,
+    experiment_spec: ABExperimentSpec | None = None,
 ) -> dict[str, Any]:
     config = MODE_CONFIG[mode]
+    effective_options = (
+        deepcopy(retrieval_options)
+        if retrieval_options is not None
+        else deepcopy(config["retrieval_options"] or {})
+    )
     eval_set = [
         {"question": item.query, "ground_truth": item.ground_truth}
         for item in dataset.items
@@ -235,8 +303,12 @@ async def _run_rag(
             f"/api/v2/knowledge-bases/{kb_id}/evaluate",
             json={
                 "eval_set": eval_set,
-                "retrieval_options": config["retrieval_options"],
-                "name": f"p0-01-{mode}",
+                "retrieval_options": effective_options,
+                "name": (
+                    f"p2-{experiment_spec.variant_id}"
+                    if experiment_spec is not None
+                    else f"p0-01-{mode}"
+                ),
             },
         )
     )
@@ -249,17 +321,20 @@ async def _run_rag(
         detail = details[index] if index < len(details) else {}
         sample = samples[index] if index < len(samples) else None
         cases.append(_rag_case(item, detail, sample))
-    return {
+    payload = {
         "mode": mode,
         "label": config["label"],
         "status": result.get("status"),
         "task_id": task_id,
-        "retrieval_options": config["retrieval_options"],
+        "retrieval_options": effective_options,
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
         "cases": [case.model_dump(mode="json") for case in cases],
         "aggregate": aggregate_results(cases),
         "raw_response": result,
     }
+    if experiment_spec is not None:
+        payload["variant"] = _variant_metadata(experiment_spec)
+    return payload
 
 
 async def _read_sse(response: httpx.Response) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool]:
@@ -429,7 +504,34 @@ async def _run_agent(
 
 
 async def run(args: argparse.Namespace) -> Path:
-    dataset_path = Path(args.eval_set)
+    experiment_config_value = getattr(args, "experiment_config", None)
+    experiment_plan: ABExperimentPlan | None = None
+    experiment_config_path: Path | None = None
+    if experiment_config_value:
+        experiment_config_path = _repo_path(experiment_config_value)
+        experiment_plan = load_ab_plan(experiment_config_path)
+        if getattr(args, "modes", _DEFAULT_MODES) != _DEFAULT_MODES:
+            raise ValueError("使用 --experiment-config 时不能同时指定 --modes")
+        dataset_path = _resolve_experiment_dataset(
+            config_path=experiment_config_path,
+            plan=experiment_plan,
+            cli_eval_set=getattr(args, "eval_set", None),
+        )
+        execution_specs = expand_ab_plan(experiment_plan, MODE_CONFIG)
+    else:
+        dataset_path = _repo_path(
+            getattr(args, "eval_set", None) or _DEFAULT_EVAL_SET
+        )
+        modes = [
+            mode.strip()
+            for mode in getattr(args, "modes", _DEFAULT_MODES).split(",")
+            if mode.strip()
+        ]
+        unknown = [mode for mode in modes if mode not in MODE_CONFIG]
+        if unknown:
+            raise ValueError(f"未知模式 {unknown}，可选：{list(MODE_CONFIG)}")
+        execution_specs = [_mode_spec(mode) for mode in modes]
+
     _load_runtime_environment()
     full_dataset = load_evaluation_dataset(dataset_path)
     dataset, selection = _select_dataset(
@@ -441,16 +543,29 @@ async def run(args: argparse.Namespace) -> Path:
     kb_id = args.kb_id or (next(iter(kb_ids)) if len(kb_ids) == 1 else None)
     if not kb_id:
         raise ValueError("数据集包含多个 kb_id，请显式传入 --kb-id")
-    modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
-    unknown = [mode for mode in modes if mode not in MODE_CONFIG]
-    if unknown:
-        raise ValueError(f"未知模式 {unknown}，可选：{list(MODE_CONFIG)}")
     manifest = _manifest(dataset_path, full_dataset)
+    if experiment_plan is not None and experiment_config_path is not None:
+        manifest["experiment"] = build_experiment_manifest(
+            experiment_plan,
+            config_path=experiment_config_path,
+            config_display_path=_relative_dataset_path(experiment_config_path),
+            specs=execution_specs,
+        )
+    else:
+        manifest["experiment"] = {
+            "kind": "fixed_modes",
+            "modes": [spec.mode for spec in execution_specs],
+        }
     manifest["selection"] = selection
     manifest["kb_id"] = kb_id
     manifest["base_url"] = args.base_url
     results: list[dict[str, Any]] = []
-    output = Path(args.output) if args.output else ROOT / f"eval_p0_baseline_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    if args.output:
+        output = Path(args.output)
+    elif experiment_plan is not None:
+        output = ROOT / f"eval_p2_ab_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    else:
+        output = ROOT / f"eval_p0_baseline_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     async with httpx.AsyncClient(base_url=args.base_url, timeout=args.http_timeout, trust_env=False) as client:
         try:
             health = await client.get("/health")
@@ -469,16 +584,37 @@ async def run(args: argparse.Namespace) -> Path:
             output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             logger.error("真实 API/基础设施不可用，已保存阻塞报告：%s", output)
             return output
-        for mode in modes:
-            logger.info("开始真实评估模式：%s", mode)
+        for spec in execution_specs:
+            mode = spec.mode
+            logger.info("开始真实评估模式：%s variant=%s", mode, spec.variant_id)
             try:
                 if mode == "agent":
                     result = await _run_agent(client, dataset, kb_id, args.http_timeout)
                 else:
-                    result = await _run_rag(client, kb_id, dataset, mode, args.poll_timeout, args.poll_interval)
+                    result = await _run_rag(
+                        client,
+                        kb_id,
+                        dataset,
+                        mode,
+                        args.poll_timeout,
+                        args.poll_interval,
+                        retrieval_options=(
+                            spec.retrieval_options if experiment_plan is not None else None
+                        ),
+                        experiment_spec=spec if experiment_plan is not None else None,
+                    )
             except Exception as exc:  # noqa: BLE001
-                logger.error("模式 %s 失败：%s", mode, exc)
-                result = {"mode": mode, "label": MODE_CONFIG[mode]["label"], "status": "failed", "error": f"{type(exc).__name__}: {exc}", "cases": [], "aggregate": aggregate_results([])}
+                logger.error("模式 %s variant=%s 失败：%s", mode, spec.variant_id, exc)
+                result = {
+                    "mode": mode,
+                    "label": MODE_CONFIG[mode]["label"],
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "cases": [],
+                    "aggregate": aggregate_results([]),
+                }
+                if experiment_plan is not None:
+                    result["variant"] = _variant_metadata(spec)
             results.append(result)
     payload = {"manifest": manifest, "experiments": results}
     output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -488,10 +624,17 @@ async def run(args: argparse.Namespace) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="P0-01 四模式真实评估运行器")
-    parser.add_argument("--eval-set", default=str(ROOT / "data/evaluation/p0_baseline_v1.json"))
+    parser.add_argument("--eval-set", default=None)
+    parser.add_argument(
+        "--experiment-config",
+        "--ab-config",
+        dest="experiment_config",
+        default=None,
+        help="单变量 AB 实验计划 JSON；启用后固定使用计划中的评估集",
+    )
     parser.add_argument("--kb-id", default=None)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--modes", default="vector,hybrid,hybrid_graph,agent")
+    parser.add_argument("--modes", default=_DEFAULT_MODES)
     parser.add_argument("--limit", type=int, default=None, help="最多评估多少条；不传则运行完整数据集")
     parser.add_argument("--offset", type=int, default=0, help="从固定集第几条开始，默认 0")
     parser.add_argument("--poll-timeout", type=int, default=900)
@@ -499,7 +642,7 @@ def main() -> None:
     parser.add_argument("--http-timeout", type=int, default=180)
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    setup_logging(debug=False)
     asyncio.run(run(args))
 
 

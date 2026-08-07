@@ -26,6 +26,7 @@ from app.core.config import get_settings
 from app.llm.client import build_completion_kwargs
 from app.models.knowledge_base import KnowledgeBase
 from app.observability.analytics_writer import write_analytics_snapshot
+from app.observability.langfuse import observe_span
 from app.observability.tracer import Tracer
 from app.rag.citation import (
     build_citation_system_prompt,
@@ -461,6 +462,7 @@ async def _do_retrieve(
     """
     tags_kw = entity_tags or None
     search_top_k = top_k or resolved.top_k
+    rerank_candidate_top_n = getattr(resolved, "rerank_top_n", 30)
 
     if resolved.query_rewrite == "multi_query" and rewrite_result.sub_queries:
         queries = list(rewrite_result.sub_queries) + [body.query]
@@ -472,6 +474,7 @@ async def _do_retrieve(
             reranker_enable=resolved.reranker_enable,
             similarity_threshold=resolved.similarity_threshold,
             bm25_enable=resolved.bm25_enable,
+            rerank_top_n=rerank_candidate_top_n,
         )
 
     # none / hyde / multi_query 但子查询为空（软降级）→ 单路检索
@@ -483,6 +486,8 @@ async def _do_retrieve(
         reranker_enable=resolved.reranker_enable,
         similarity_threshold=resolved.similarity_threshold,
         bm25_enable=resolved.bm25_enable,
+        rrf_k=resolved.rrf_k,
+        rerank_top_n=rerank_candidate_top_n,
     )
 
 
@@ -495,6 +500,7 @@ async def _multi_query_search(
     reranker_enable: bool = True,
     similarity_threshold: float | None = None,
     bm25_enable: bool | None = None,
+    rerank_top_n: int = 30,
 ) -> list[HybridSearchResult]:
     """N 路检索结果 RRF 二次融合，按 chunk_id 去重 + rank-based 重算分数。
 
@@ -504,7 +510,9 @@ async def _multi_query_search(
         hybrid_search(query=q, top_k=top_k, entity_tags=entity_tags,
                       reranker_enable=reranker_enable,
                       similarity_threshold=similarity_threshold,
-                      bm25_enable=bm25_enable)
+                      bm25_enable=bm25_enable,
+                      rrf_k=rrf_k,
+                      rerank_top_n=rerank_top_n)
         for q in queries
     ]
     settings = get_settings()
@@ -629,14 +637,56 @@ async def generate_answer(
             max_tokens=2000,
             settings_obj=settings,
         )
-        response = await asyncio.wait_for(
-            litellm.acompletion(**kwargs),
-            timeout=hard_timeout,
-        )
-        return response.choices[0].message.content or ""
+        with observe_span(
+            "model",
+            input={
+                "message_count": len(messages),
+                "prompt_chars": sum(len(str(message.get("content") or "")) for message in messages),
+            },
+            kind="generation",
+            model=kwargs.get("model"),
+        ) as model_span:
+            response = await asyncio.wait_for(
+                litellm.acompletion(**kwargs),
+                timeout=hard_timeout,
+            )
+            content = response.choices[0].message.content or ""
+            model_span.end(
+                output={"answer_len": len(content)},
+                usage=_extract_litellm_usage(response),
+            )
+            return content
     except TimeoutError:
         logger.error("V2 query LLM 生成超时（%.0fs），返回兜底文案", hard_timeout)
         return "抱歉，答案生成超时，请稍后重试。"
     except Exception as e:  # noqa: BLE001
         logger.error("V2 query LLM 生成失败: %s", e)
         return f"生成答案时遇到错误：{type(e).__name__}。请稍后重试。"
+
+
+def _extract_litellm_usage(response) -> dict[str, int] | None:
+    """从 LiteLLM 响应中提取标准 token 用量。"""
+    usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+    if hasattr(usage, "model_dump"):
+        usage = usage.model_dump()
+    elif hasattr(usage, "dict"):
+        usage = usage.dict()
+    if not isinstance(usage, dict):
+        return None
+
+    result: dict[str, int] = {}
+    for source, target in (
+        ("prompt_tokens", "input_tokens"),
+        ("input_tokens", "input_tokens"),
+        ("completion_tokens", "output_tokens"),
+        ("output_tokens", "output_tokens"),
+        ("total_tokens", "total_tokens"),
+    ):
+        value = usage.get(source)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            result[target] = int(value)
+    if "total_tokens" not in result:
+        total = result.get("input_tokens", 0) + result.get("output_tokens", 0)
+        if total:
+            result["total_tokens"] = total
+    return result or None

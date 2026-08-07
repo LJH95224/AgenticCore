@@ -18,7 +18,6 @@ from app.rag.retriever import (
     search_knowledge_base,
 )
 
-
 # ──────────────────── _build_filter_expr ────────────────────
 
 
@@ -302,6 +301,22 @@ def test_tool_name_and_args_schema_for_llm():
     assert "document_id" in props
     # KG-04 联合查询参数
     assert "entity_tags" in props
+
+
+def test_tool_schema_rejects_invalid_optional_values_and_extra_fields():
+    """检索工具 schema 应拒绝空过滤值、越界 top_k 和模型臆造字段。"""
+    from pydantic import ValidationError
+
+    schema = search_knowledge_base.args_schema
+
+    with pytest.raises(ValidationError):
+        schema.model_validate({"query": "台风", "top_k": 0})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"query": "台风", "doc_type": "  "})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"query": "台风", "entity_tags": []})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"query": "台风", "unused": "猜测参数"})
 
 
 def test_tool_registered_in_tool_map():

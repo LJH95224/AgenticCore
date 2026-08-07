@@ -3,7 +3,6 @@
 只验默认值与从环境变量读取的行为，不连真服务。
 """
 
-import importlib
 import os
 
 
@@ -181,3 +180,14 @@ def test_tool_timeout_settings_have_defaults():
     # 未知工具的兜底默认
     assert s.tool_timeout_s.get("__default__") == 15
     _cleanup("MILVUS_SEARCH_TIMEOUT_S", "TOOL_TIMEOUT_S")
+
+
+def test_agent_budget_and_total_timeout_have_defaults():
+    """P4：Agent 应有独立的工具调用预算和总超时配置。"""
+    s = _fresh_settings(
+        AGENT_MAX_TOOL_CALLS=None,
+        AGENT_TOTAL_TIMEOUT_S=None,
+    )
+    assert s.agent_max_tool_calls == 8
+    assert s.agent_total_timeout_s == 15.0
+    _cleanup("AGENT_MAX_TOOL_CALLS", "AGENT_TOTAL_TIMEOUT_S")

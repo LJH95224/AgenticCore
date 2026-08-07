@@ -371,7 +371,15 @@ def _read_tool_signatures() -> dict[str, tuple[set[str], set[str]]]:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             is_tool = any(
-                isinstance(decorator, ast.Name) and decorator.id == "tool"
+                (
+                    isinstance(decorator, ast.Name)
+                    and decorator.id == "tool"
+                )
+                or (
+                    isinstance(decorator, ast.Call)
+                    and isinstance(decorator.func, ast.Name)
+                    and decorator.func.id == "tool"
+                )
                 for decorator in node.decorator_list
             )
             if not is_tool:

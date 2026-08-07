@@ -7,7 +7,7 @@
 
 import re
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, field_validator
@@ -64,6 +64,10 @@ class Settings(BaseSettings):
         default="agenticcore_test", alias="TEST_DATABASE_SCHEMA"
     )
     test_database_url: str | None = Field(default=None, alias="TEST_DATABASE_URL")
+    # 数据库启动策略：开发/测试默认 create_all，正式环境必须显式使用 Alembic
+    database_bootstrap_mode: Literal["create_all", "alembic_only"] = Field(
+        default="create_all", alias="DATABASE_BOOTSTRAP_MODE"
+    )
 
     # 评估故障注入只允许开发/评估环境显式开启，生产环境默认拒绝请求字段。
     evaluation_fault_injection_enable: bool = Field(
@@ -120,8 +124,16 @@ class Settings(BaseSettings):
     litellm_timeout: float = Field(default=60.0, alias="LITELLM_TIMEOUT")
     litellm_num_retries: int = Field(default=2, alias="LITELLM_NUM_RETRIES")
 
-    # --- Agent 控制（3.3 阶段使用，先预留默认值） ---
+    # --- Agent 控制（P4） ---
     agent_max_iterations: int = Field(default=5, alias="AGENT_MAX_ITERATIONS")
+    # 单次请求所有工具调用（含重试和同轮并行调用）的总预算
+    agent_max_tool_calls: int = Field(
+        default=8, alias="AGENT_MAX_TOOL_CALLS", ge=1, le=50
+    )
+    # Agent 图执行总硬超时；超时由 runner 转成可落库的降级 done 事件
+    agent_total_timeout_s: float = Field(
+        default=15.0, alias="AGENT_TOTAL_TIMEOUT_S", gt=0.0, le=300.0
+    )
 
     # --- Milvus 向量库（3.5 阶段启用） ---
     # PyMilvus 2.6+ 的 MilvusClient 同时兼容本地 standalone 与 Zilliz Cloud：
@@ -140,6 +152,12 @@ class Settings(BaseSettings):
     embedding_api_base: str | None = Field(default=None, alias="EMBEDDING_API_BASE")
     # 必须与 Milvus Collection 中 vector 字段的 dim 严格一致，否则写入/检索都会出错
     embedding_dimension: int = Field(default=4096, alias="EMBEDDING_DIMENSION")
+    # 可选：Embedding 每输入 token 的美元成本；未配置时保持成本未知，不伪造零成本
+    embedding_input_cost_per_token: float | None = Field(
+        default=None,
+        alias="EMBEDDING_INPUT_COST_PER_TOKEN",
+        ge=0,
+    )
 
     # --- RAG 权限基线（硬编码，接入用户体系后再替换） ---
     # 工具内部检索时会自动追加 ARRAY_CONTAINS(allowed_roles, rag_default_role) 过滤
@@ -185,13 +203,55 @@ class Settings(BaseSettings):
     # 启用后，入库时同时写入稀疏向量（BM25），检索时向量+BM25 双路 RRF 融合
     bm25_enable: bool = Field(default=True, alias="BM25_ENABLE")
     # RRF 融合常数 k（默认 60，标准值）
-    rrf_k: int = Field(default=60, alias="RRF_K")
+    rrf_k: int = Field(default=60, alias="RRF_K", ge=1, le=1000)
+    # Reranker 候选数量；最终返回数量仍由 top_k 控制
+    rerank_top_n: int = Field(default=30, alias="RERANK_TOP_N", ge=1, le=100)
 
     # --- Trace 可观测性（OBS-01/02） ---
     # 启用后，每次 /v2/query 调用自动写 trace 到 agent_traces 表
     trace_enable: bool = Field(default=True, alias="TRACE_ENABLE")
-    # Trace 数据保留天数（过期记录由定期清理 cron 清理）
-    trace_retention_days: int = Field(default=90, alias="TRACE_RETENTION_DAYS")
+    # Trace 数据保留天数（过期记录由定期清理任务清理）
+    trace_retention_days: int = Field(
+        default=90, alias="TRACE_RETENTION_DAYS", ge=1, le=3650
+    )
+    # Analytics 与 Trace 分开保留，避免长期聚合数据被短周期 Trace 策略误删
+    analytics_retention_days: int = Field(
+        default=90, alias="ANALYTICS_RETENTION_DAYS", ge=1, le=3650
+    )
+    # 评估任务及其 JSONB 结果保留天数，避免评估数据无限增长
+    eval_retention_days: int = Field(
+        default=365, alias="EVAL_RETENTION_DAYS", ge=1, le=3650
+    )
+    # 观测数据过期清理总开关；关闭时保留数据，不影响线上查询链路
+    retention_cleanup_enable: bool = Field(
+        default=True, alias="RETENTION_CLEANUP_ENABLE"
+    )
+    # 观测数据清理任务周期，默认每天一次
+    retention_cleanup_interval_s: int = Field(
+        default=86400, alias="RETENTION_CLEANUP_INTERVAL_S", ge=60
+    )
+    # 单次删除批量，避免大表过期清理持有长事务锁
+    retention_cleanup_batch_size: int = Field(
+        default=1000, alias="RETENTION_CLEANUP_BATCH_SIZE", ge=1, le=10000
+    )
+
+    # --- Langfuse 线上观测（P5） ---
+    # Langfuse 是 PG Trace 的可选旁路；未开启、未配置密钥或 SDK 不可用时 fail-open。
+    langfuse_enabled: bool = Field(default=False, alias="LANGFUSE_ENABLED")
+    langfuse_public_key: str | None = Field(default=None, alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: str | None = Field(default=None, alias="LANGFUSE_SECRET_KEY")
+    langfuse_host: str = Field(
+        default="https://cloud.langfuse.com", alias="LANGFUSE_HOST"
+    )
+    langfuse_environment: str | None = Field(default=None, alias="LANGFUSE_ENVIRONMENT")
+    langfuse_release: str | None = Field(default=None, alias="LANGFUSE_RELEASE")
+    langfuse_sample_rate: float = Field(
+        default=1.0, alias="LANGFUSE_SAMPLE_RATE", ge=0.0, le=1.0
+    )
+    langfuse_flush_at: int = Field(default=1, alias="LANGFUSE_FLUSH_AT", ge=1, le=1000)
+    langfuse_flush_timeout_s: float = Field(
+        default=2.0, alias="LANGFUSE_FLUSH_TIMEOUT_S", gt=0.0, le=30.0
+    )
 
     # --- Query 增强（HRE-01 / HRE-02） ---
     # Query 改写器使用的 LLM 模型；留空则复用 LITELLM_MODEL
@@ -227,6 +287,10 @@ class Settings(BaseSettings):
     query_ner_timeout_s: float = Field(default=8.0, alias="QUERY_NER_TIMEOUT_S")
     # 图谱锚定单实体 Cypher 查询硬超时（秒），多实体并发时使用
     graph_anchor_timeout_s: float = Field(default=5.0, alias="GRAPH_ANCHOR_TIMEOUT_S")
+    # 显式实体别名映射，JSON 对象格式为 {"别名": "规范名称"}；默认不做猜测合并
+    kg_entity_aliases: dict[str, str] = Field(
+        default_factory=dict, alias="KG_ENTITY_ALIASES"
+    )
 
     # --- IDP 智能文档处理（IDP-03 / IDP-04 / IDP-05） ---
     # 表格描述 / 段落摘要 / 文档元数据三步统一用此 LLM；留空则复用 LITELLM_MODEL
@@ -240,6 +304,22 @@ class Settings(BaseSettings):
     idp_concurrency: int = Field(default=5, alias="IDP_CONCURRENCY")
     # 文档元数据提取时取前 N 个字符做输入（PRD §IDP-05 推荐前 3000 token，约 8000 中文）
     idp_doc_meta_input_chars: int = Field(default=8000, alias="IDP_DOC_META_INPUT_CHARS")
+
+    # --- 入库 OCR（P1-02） ---
+    # 默认关闭；开启后仅对没有原生文本层的 PDF 页面做 OCR 回退。
+    ingest_ocr_enable: bool = Field(default=False, alias="INGEST_OCR_ENABLE")
+    ingest_ocr_language: str = Field(default="chi_sim+eng", alias="INGEST_OCR_LANGUAGE")
+    ingest_ocr_dpi: int = Field(default=200, alias="INGEST_OCR_DPI", ge=72, le=600)
+    # OCR 结果置信度统一为 0 到 1；低于阈值的页面只告警，不阻断入库。
+    ingest_ocr_min_confidence: float = Field(
+        default=0.6, alias="INGEST_OCR_MIN_CONFIDENCE", ge=0.0, le=1.0
+    )
+    # 可选的 Tesseract 可执行文件路径；为空时使用系统 PATH。
+    ingest_ocr_tesseract_cmd: str | None = Field(
+        default=None, alias="INGEST_OCR_TESSERACT_CMD"
+    )
+    # 大文档 NER 每批最多创建的协程数量，避免一次性 materialize 全部任务。
+    ingest_ner_batch_size: int = Field(default=32, alias="INGEST_NER_BATCH_SIZE", ge=1, le=500)
 
     # --- 答案自检（CHC-04） ---
     # 留空则复用 LITELLM_MODEL（与 IDP_LLM_MODEL / KG_NER_MODEL 同款解耦风格）

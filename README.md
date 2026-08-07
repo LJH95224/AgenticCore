@@ -118,6 +118,14 @@ EMBEDDING_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxx
 EMBEDDING_API_BASE=https://api.siliconflow.cn/v1
 EMBEDDING_DIMENSION=4096
 
+# --- Langfuse（可选旁路；未配置或不可用时不阻断主链路） ---
+LANGFUSE_ENABLED=false
+LANGFUSE_PUBLIC_KEY=pk-xxxxxxxxxxxxxxxxxxxxxxx
+LANGFUSE_SECRET_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxx
+LANGFUSE_HOST=https://cloud.langfuse.com
+LANGFUSE_ENVIRONMENT=development
+LANGFUSE_RELEASE=local
+
 # --- Reranker（可选；none = 跳过精排） ---
 RERANKER_TYPE=api
 RERANKER_MODEL=Qwen/Qwen3-Reranker-8B
@@ -138,7 +146,7 @@ REDIS_URL=redis://127.0.0.1:6379/0
 uv run alembic upgrade head
 ```
 
-> 启动期也会跑 `_create_all_with_retry` + `_ensure_v2_compat_columns` 兜底建表 / 补列，但**生产部署务必先跑 Alembic**。
+> 开发/测试默认由启动期 `_create_all_with_retry` + `_ensure_v2_compat_columns` 兜底建表 / 补列；生产或预发布必须设置 `APP_ENV=production`（或 `staging`）与 `DATABASE_BOOTSTRAP_MODE=alembic_only`，并在启动前执行 Alembic。
 
 ### 5. 启动 API
 
@@ -297,10 +305,11 @@ alembic revision --autogenerate -m "add foo column"       # 生成新迁移
 
 | 类别 | 关键变量 |
 |------|---------|
-| 应用 | `APP_ENV` / `APP_DEBUG` / `CORS_ALLOW_ORIGINS` |
+| 应用 | `APP_ENV` / `APP_DEBUG` / `CORS_ALLOW_ORIGINS` / `DATABASE_BOOTSTRAP_MODE` |
 | 数据库 | `DATABASE_URL`（必须 `postgresql+asyncpg://`） |
 | LLM 网关 | `LITELLM_MODEL` / `LITELLM_API_KEY` / `LITELLM_API_BASE` |
 | Embedding | `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` |
+| Langfuse（可选） | `LANGFUSE_ENABLED` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` |
 | Milvus | `MILVUS_URI` / `MILVUS_TOKEN` |
 | Neo4j | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` |
 | Redis / Celery | `REDIS_URL` / `CELERY_BROKER_URL` / `CELERY_RESULT_BACKEND` |

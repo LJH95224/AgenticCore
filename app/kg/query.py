@@ -46,8 +46,8 @@ def build_cypher(
 
     单独成函数，让单测能直接断言 Cypher 文本而不必跑真 Neo4j。
 
-    传入 kb_ids 时追加 `start.kb_id IN $kb_ids` 过滤——只查这些
-    KB 的子图，不污染其它 KB 的实体。kb_ids=None 时不过滤。
+    起点名称支持 canonical name 或显式 aliases；传入 kb_ids 时只查这些
+    KB 的子图，不污染其它 KB 的实体。
     """
     where_clauses: list[str] = []
     if entity_type:
@@ -59,6 +59,9 @@ def build_cypher(
         where_clauses.append(
             "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)"
         )
+    where_clauses.append(
+        "(start.name = $name OR $name IN coalesce(start.aliases, []))"
+    )
 
     where_block = ""
     if where_clauses:
@@ -66,7 +69,7 @@ def build_cypher(
 
     # 变长路径 [r*1..N]：N 不能参数化，但已 clamp 到 [1,5] 安全
     return (
-        f"MATCH path = (start:Entity {{name: $name}})-[r*1..{max_hops}]-(neighbor)\n"
+        f"MATCH path = (start:Entity)-[r*1..{max_hops}]-(neighbor)\n"
         f"{where_block}"
         f"RETURN start.name AS start, start.type AS start_type,\n"
         f"       [n IN nodes(path) | "

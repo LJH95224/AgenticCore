@@ -19,9 +19,13 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Literal
+
+from app.core.config import get_settings
+from app.ingest.ocr import OCRAdapter, TesseractOCRAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,9 @@ class StructuredBlock:
     content: str  # 块内容（表格类型为 markdown 格式）
     page_number: int | None  # 页码（PDF 有效）
     position_index: int  # 文档内序号，从 0 开始
+    extraction_source: Literal["native", "ocr"] = "native"  # 内容来源
+    ocr_confidence: float | None = None  # OCR 置信度（0 到 1）
+    ocr_low_quality: bool = False  # 是否低于 OCR 质量阈值
 
 
 def _make_block_id() -> str:
@@ -74,7 +81,47 @@ def _make_block_id() -> str:
 # ──────────────── 结构感知解析器 ────────────────
 
 
-def _parse_pdf_structured(path: Path) -> list[StructuredBlock]:
+@dataclass(frozen=True)
+class _PdfRawBlock:
+    """PDF 原始块，尚未推断标题层级。"""
+
+    page_number: int
+    text: str
+    font_size: float
+    is_bold: bool
+    extraction_source: Literal["native", "ocr"] = "native"
+    ocr_confidence: float | None = None
+    ocr_low_quality: bool = False
+
+
+def _resolve_ocr_adapter(
+    adapter: OCRAdapter | None,
+) -> tuple[OCRAdapter | None, float]:
+    """解析 OCR 配置；显式注入适配器时绕过开关但仍使用质量阈值。"""
+    settings = get_settings()
+    if adapter is not None:
+        return adapter, settings.ingest_ocr_min_confidence
+    if not settings.ingest_ocr_enable:
+        return None, settings.ingest_ocr_min_confidence
+
+    try:
+        configured = TesseractOCRAdapter(
+            language=settings.ingest_ocr_language,
+            dpi=settings.ingest_ocr_dpi,
+            tesseract_cmd=settings.ingest_ocr_tesseract_cmd,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("OCR 适配器初始化失败，跳过 OCR: error_type=%s", type(exc).__name__)
+        return None, settings.ingest_ocr_min_confidence
+    return configured, settings.ingest_ocr_min_confidence
+
+
+def _parse_pdf_structured(
+    path: Path,
+    *,
+    ocr_adapter: OCRAdapter | None = None,
+    ocr_min_confidence: float = 0.6,
+) -> list[StructuredBlock]:
     """PDF 结构感知解析：按字体大小/粗细推断标题层级。
 
     启发式规则：
@@ -99,9 +146,11 @@ def _parse_pdf_structured(path: Path) -> list[StructuredBlock]:
     try:
         # 第一遍：收集所有 text block 的字号信息，用于标题推断
         all_font_sizes: list[float] = []
-        page_blocks_raw: list[tuple[int, str, float, bool]] = []  # (page, text, fontsize, bold)
+        page_blocks_raw: list[_PdfRawBlock] = []
 
         for page_idx, page in enumerate(doc):
+            page_number = page_idx + 1
+            has_native_text = False
             text_dict = page.get_text("dict")
             for block_info in text_dict.get("blocks", []):
                 if block_info.get("type") != 0:  # 0=text block, 1=image block
@@ -125,8 +174,54 @@ def _parse_pdf_structured(path: Path) -> list[StructuredBlock]:
                 block_text = " ".join(block_text_parts).strip()
                 if not block_text:
                     continue
+                has_native_text = True
                 all_font_sizes.append(max_font_size)
-                page_blocks_raw.append((page_idx + 1, block_text, max_font_size, is_bold))
+                page_blocks_raw.append(
+                    _PdfRawBlock(
+                        page_number=page_number,
+                        text=block_text,
+                        font_size=max_font_size,
+                        is_bold=is_bold,
+                    )
+                )
+
+            if has_native_text or ocr_adapter is None:
+                if not has_native_text:
+                    logger.warning("PDF 解析: 第 %d 页无文本(可能是扫描页)已跳过", page_number)
+                continue
+
+            try:
+                ocr_result = ocr_adapter.recognize(page, page_number=page_number)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "PDF OCR 失败: page=%d error_type=%s，跳过该页",
+                    page_number,
+                    type(exc).__name__,
+                )
+                continue
+
+            ocr_text = (ocr_result.text or "").strip()
+            if not ocr_text:
+                logger.warning("PDF OCR: 第 %d 页未识别到文本，跳过该页", page_number)
+                continue
+
+            page_blocks_raw.append(
+                _PdfRawBlock(
+                    page_number=page_number,
+                    text=ocr_text,
+                    font_size=0.0,
+                    is_bold=False,
+                    extraction_source="ocr",
+                    ocr_confidence=ocr_result.confidence,
+                    ocr_low_quality=ocr_result.is_low_quality(ocr_min_confidence),
+                )
+            )
+            logger.info(
+                "PDF OCR 完成: page=%d confidence=%s low_quality=%s",
+                page_number,
+                ocr_result.confidence,
+                ocr_result.is_low_quality(ocr_min_confidence),
+            )
 
         # 计算字号阈值用于标题推断
         if all_font_sizes:
@@ -166,8 +261,8 @@ def _parse_pdf_structured(path: Path) -> list[StructuredBlock]:
         current_heading_path: list[str] = []
         current_heading_levels: dict[int, str] = {}  # level → title
 
-        for page_num, text, font_size, bold in page_blocks_raw:
-            heading_level = _infer_heading_level(font_size, bold)
+        for raw_block in page_blocks_raw:
+            heading_level = _infer_heading_level(raw_block.font_size, raw_block.is_bold)
 
             if heading_level is not None:
                 # 这是一个标题 block
@@ -175,7 +270,7 @@ def _parse_pdf_structured(path: Path) -> list[StructuredBlock]:
                 for lvl in list(current_heading_levels.keys()):
                     if lvl >= heading_level:
                         del current_heading_levels[lvl]
-                current_heading_levels[heading_level] = text
+                current_heading_levels[heading_level] = raw_block.text
                 # 重建 heading_path
                 current_heading_path = [
                     current_heading_levels[lvl]
@@ -186,20 +281,26 @@ def _parse_pdf_structured(path: Path) -> list[StructuredBlock]:
                     block_id=_make_block_id(),
                     block_type="heading",
                     heading_path=list(current_heading_path[:-1]),  # 不含自身
-                    content=text,
-                    page_number=page_num,
+                    content=raw_block.text,
+                    page_number=raw_block.page_number,
                     position_index=position,
+                    extraction_source=raw_block.extraction_source,
+                    ocr_confidence=raw_block.ocr_confidence,
+                    ocr_low_quality=raw_block.ocr_low_quality,
                 )
             else:
                 # 判断是否为表格（启发式：含多个 | 分隔符或多行 tab 分隔）
-                is_table = _detect_table(text)
+                is_table = _detect_table(raw_block.text)
                 block = StructuredBlock(
                     block_id=_make_block_id(),
                     block_type="table" if is_table else "paragraph",
                     heading_path=list(current_heading_path),
-                    content=text,
-                    page_number=page_num,
+                    content=raw_block.text,
+                    page_number=raw_block.page_number,
                     position_index=position,
+                    extraction_source=raw_block.extraction_source,
+                    ocr_confidence=raw_block.ocr_confidence,
+                    ocr_low_quality=raw_block.ocr_low_quality,
                 )
 
             blocks.append(block)
@@ -584,8 +685,13 @@ _STRUCTURED_PARSERS: dict[str, Callable[[Path], list[StructuredBlock]]] = {
 }
 
 # 兼容解析器（返回 str；保留原始实现，不包装结构化解析器）
-def _parse_pdf_text(path: Path) -> str:
-    """PDF → 纯文本。原始实现保留，空页 warning 逻辑不变。"""
+def _parse_pdf_text(
+    path: Path,
+    *,
+    ocr_adapter: OCRAdapter | None = None,
+    ocr_min_confidence: float = 0.6,
+) -> str:
+    """PDF → 纯文本；扫描页可通过注入适配器做 OCR 回退。"""
     try:
         import fitz  # pymupdf
     except ImportError as e:
@@ -601,10 +707,37 @@ def _parse_pdf_text(path: Path) -> str:
         empty_pages: list[int] = []
         for page_idx, page in enumerate(doc):
             text = page.get_text() or ""
-            if not text.strip():
-                empty_pages.append(page_idx + 1)
+            if text.strip():
+                parts.append(text)
                 continue
-            parts.append(text)
+
+            page_number = page_idx + 1
+            if ocr_adapter is None:
+                empty_pages.append(page_number)
+                continue
+
+            try:
+                ocr_result = ocr_adapter.recognize(page, page_number=page_number)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "PDF OCR 失败: page=%d error_type=%s，跳过该页",
+                    page_number,
+                    type(exc).__name__,
+                )
+                empty_pages.append(page_number)
+                continue
+
+            ocr_text = (ocr_result.text or "").strip()
+            if not ocr_text:
+                empty_pages.append(page_number)
+                continue
+            parts.append(ocr_text)
+            if ocr_result.is_low_quality(ocr_min_confidence):
+                logger.warning(
+                    "PDF OCR 结果低质量: page=%d confidence=%s",
+                    page_number,
+                    ocr_result.confidence,
+                )
         if empty_pages:
             logger.warning(
                 "PDF 解析: %d 页无文本(可能是扫描页)已跳过 - 页码=%s",
@@ -717,7 +850,12 @@ def check_mime_compatibility(filename: str, declared_mime: str | None) -> bool:
     return declared_mime.lower() in expected
 
 
-def parse_document(path: str | Path, *, filename: str | None = None) -> str:
+def parse_document(
+    path: str | Path,
+    *,
+    filename: str | None = None,
+    ocr_adapter: OCRAdapter | None = None,
+) -> str:
     """兼容入口：根据扩展名分发到具体解析器，返回纯文本。
 
     Args:
@@ -742,13 +880,24 @@ def parse_document(path: str | Path, *, filename: str | None = None) -> str:
         )
 
     logger.info("解析文件: name=%s ext=%s", filename or p.name, ext)
-    text = parser(p)
+    if ext == ".pdf":
+        resolved_adapter, min_confidence = _resolve_ocr_adapter(ocr_adapter)
+        text = _parse_pdf_text(
+            p,
+            ocr_adapter=resolved_adapter,
+            ocr_min_confidence=min_confidence,
+        )
+    else:
+        text = parser(p)
     logger.info("解析完成: name=%s 文本长度=%d", filename or p.name, len(text))
     return text
 
 
 def parse_document_structured(
-    path: str | Path, *, filename: str | None = None
+    path: str | Path,
+    *,
+    filename: str | None = None,
+    ocr_adapter: OCRAdapter | None = None,
 ) -> list[StructuredBlock]:
     """结构感知解析入口：返回 StructuredBlock 列表。
 
@@ -774,7 +923,15 @@ def parse_document_structured(
         )
 
     logger.info("结构感知解析: name=%s ext=%s", filename or p.name, ext)
-    blocks = parser(p)
+    if ext == ".pdf":
+        resolved_adapter, min_confidence = _resolve_ocr_adapter(ocr_adapter)
+        blocks = _parse_pdf_structured(
+            p,
+            ocr_adapter=resolved_adapter,
+            ocr_min_confidence=min_confidence,
+        )
+    else:
+        blocks = parser(p)
     logger.info(
         "结构感知解析完成: name=%s blocks=%d types=%s",
         filename or p.name,

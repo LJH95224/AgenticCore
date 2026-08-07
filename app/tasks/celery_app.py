@@ -45,6 +45,8 @@ _TASK_MODULES: list[str] = [
     "app.tasks.reaper_task",
     # 阶段：KB / KbFile 外存清理补偿周期任务
     "app.tasks.cleanup_reaper_task",
+    # 阶段：Trace / Analytics / 评估任务过期数据清理
+    "app.tasks.retention_cleanup_task",
 ]
 
 
@@ -99,6 +101,14 @@ celery_app.conf.update(
             "schedule": schedule(run_every=_settings.cleanup_reaper_interval_s),
             "options": {
                 "expires": _settings.cleanup_reaper_interval_s,
+            },
+        },
+        # Trace / Analytics 过期清理
+        "purge-expired-observability": {
+            "task": "app.tasks.retention_cleanup_task.purge_expired_observability",
+            "schedule": schedule(run_every=_settings.retention_cleanup_interval_s),
+            "options": {
+                "expires": _settings.retention_cleanup_interval_s,
             },
         },
     },

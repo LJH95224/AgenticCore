@@ -292,6 +292,35 @@ def test_parse_pdf_extracts_all_text_pages(pdf_file):
     assert "Hello world" in text
 
 
+def test_parse_pdf_structured_heading_path_uses_current_heading_text(tmp_path):
+    """PDF 标题路径应使用当前标题内容，而不是遍历残留文本。"""
+    import fitz
+
+    from app.ingest.parser import parse_document_structured
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 60), "Chapter One", fontname="hebo", fontsize=24)
+    for index in range(5):
+        page.insert_text(
+            (50, 100 + index * 24),
+            f"Body paragraph {index + 1}: heading context regression.",
+            fontname="helv",
+            fontsize=12,
+        )
+
+    path = tmp_path / "heading.pdf"
+    doc.save(str(path))
+    doc.close()
+
+    blocks = parse_document_structured(path)
+    heading = next(block for block in blocks if block.block_type == "heading")
+    paragraph = next(block for block in blocks if block.block_type == "paragraph")
+
+    assert heading.content == "Chapter One"
+    assert paragraph.heading_path == ["Chapter One"]
+
+
 def test_parse_pdf_empty_page_skipped_with_warning(pdf_file, caplog):
     """空页（第 3 页无文本）应被 warning + 跳过，不影响其它页。"""
     import logging

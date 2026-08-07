@@ -71,6 +71,8 @@ async def run_single_query_for_eval(
         query_rewrite=options.get("query_rewrite"),
         enable_graph_rag=options.get("enable_graph_rag"),
         similarity_threshold=options.get("similarity_threshold"),
+        rrf_k=options.get("rrf_k"),
+        rerank_top_n=options.get("rerank_top_n"),
         # 评估期不调 faithfulness（ragas 自己会算）
         enable_faithfulness_check=False,
     )
@@ -111,6 +113,8 @@ async def run_single_query_for_eval(
                 reranker_enable=resolved.reranker_enable,
                 similarity_threshold=resolved.similarity_threshold,
                 bm25_enable=resolved.bm25_enable,
+                rrf_k=resolved.rrf_k,
+                rerank_top_n=resolved.rerank_top_n,
             )
         except Exception as e:  # noqa: BLE001
             logger.error("eval_runner: 初始检索失败 query=%r err=%s", query[:60], e)
@@ -149,6 +153,8 @@ async def run_single_query_for_eval(
                             reranker_enable=resolved.reranker_enable,
                             similarity_threshold=resolved.similarity_threshold,
                             bm25_enable=resolved.bm25_enable,
+                            rrf_k=resolved.rrf_k,
+                            rerank_top_n=resolved.rerank_top_n,
                         ),
                         timeout=settings.light_graph_timeout_s,
                     )

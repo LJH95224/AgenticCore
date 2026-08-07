@@ -17,8 +17,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from app.ingest.parser import StructuredBlock
@@ -46,11 +47,63 @@ class StructuredChunk:
     position_index: int  # 文档内序号（取 chunk 首个 block 的）
     parent_chunk_id: str | None  # 父 chunk ID（双层索引用）
     is_summary: bool  # 是否为摘要 chunk（双层索引用）
+    extraction_source: Literal["native", "ocr", "mixed"] = "native"
+    ocr_confidence: float | None = None
+    ocr_low_quality: bool = False
 
 
 def _make_chunk_id() -> str:
     """生成唯一 chunk_id。"""
     return uuid.uuid4().hex
+
+
+_LAYOUT_NOISE_MAX_CHARS = 30
+_LAYOUT_NOISE_PATTERN = re.compile(
+    r"[\d\s\W_]*[a-z]{0,3}[\d\s\W_]*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_chunk_content(content: str) -> str:
+    """折叠空白并统一大小写，得到稳定的内容指纹。"""
+    return " ".join((content or "").split()).casefold()
+
+
+def _is_layout_noise(content: str) -> bool:
+    """判断内容是否像 PDF 图表坐标、单位或图例标签。"""
+    normalized = _normalize_chunk_content(content)
+    if not normalized or len(normalized) > _LAYOUT_NOISE_MAX_CHARS:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", normalized):
+        return False
+    return bool(_LAYOUT_NOISE_PATTERN.fullmatch(normalized))
+
+
+def deduplicate_layout_noise_chunks(
+    chunks: list[StructuredChunk],
+) -> tuple[list[StructuredChunk], int]:
+    """移除重复的 PDF 布局噪声，并返回移除数量。
+
+    解析 PDF 图表时，坐标轴刻度和图例可能被拆成多个短 chunk。只对不含中文、
+    长度较短且主要由数字/符号组成的重复内容去重，避免误删正文中的重复事实。
+    保留首个 chunk，并重新编号以维持后续稳定的 chunk_id 输入序列。
+    """
+    seen_noise: set[str] = set()
+    kept: list[StructuredChunk] = []
+    removed_count = 0
+
+    for chunk in chunks:
+        normalized = _normalize_chunk_content(chunk.content)
+        if _is_layout_noise(chunk.content):
+            if normalized in seen_noise:
+                removed_count += 1
+                continue
+            seen_noise.add(normalized)
+        kept.append(chunk)
+
+    if removed_count:
+        kept = [replace(chunk, index=index) for index, chunk in enumerate(kept)]
+    return kept, removed_count
 
 
 # ──────────────── tiktoken 长度函数 ────────────────
@@ -60,7 +113,7 @@ _TOKEN_LEN_FN = None
 
 
 def _get_token_len_fn():
-    """构造 tiktoken 长度函数；导入失败时退化为 len(text)。"""
+    """构造 tiktoken 长度函数；导入或资源不可用时退化为 len(text)。"""
     global _TOKEN_LEN_FN
     if _TOKEN_LEN_FN is not None:
         return _TOKEN_LEN_FN
@@ -74,8 +127,11 @@ def _get_token_len_fn():
             return len(encoding.encode(text))
 
         _TOKEN_LEN_FN = _len
-    except ImportError:
-        logger.warning("tiktoken 未安装，切片长度退化为 len(text)")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "tiktoken 不可用，切片长度退化为 len(text) err_type=%s",
+            type(exc).__name__,
+        )
         _TOKEN_LEN_FN = len
 
     return _TOKEN_LEN_FN
@@ -298,6 +354,14 @@ def _make_chunk(
     best_heading_path = max(
         (b.heading_path for b in blocks), key=lambda hp: len(hp)
     )
+    extraction_sources = {b.extraction_source for b in blocks}
+    if len(extraction_sources) == 1:
+        extraction_source = extraction_sources.pop()
+    else:
+        extraction_source = "mixed"
+    ocr_confidences = [
+        b.ocr_confidence for b in blocks if b.ocr_confidence is not None
+    ]
 
     return StructuredChunk(
         chunk_id=_make_chunk_id(),
@@ -309,6 +373,9 @@ def _make_chunk(
         position_index=first.position_index,
         parent_chunk_id=None,
         is_summary=False,
+        extraction_source=extraction_source,
+        ocr_confidence=(min(ocr_confidences) if ocr_confidences else None),
+        ocr_low_quality=any(b.ocr_low_quality for b in blocks),
     )
 
 
@@ -376,6 +443,9 @@ def _split_paragraphs(
                         position_index=block.position_index,
                         parent_chunk_id=None,
                         is_summary=False,
+                        extraction_source=block.extraction_source,
+                        ocr_confidence=block.ocr_confidence,
+                        ocr_low_quality=block.ocr_low_quality,
                     )
                 )
                 chunk_index += 1
@@ -434,4 +504,8 @@ def _split_long_text(
     return splitter.split_text(text)
 
 
-__all__ = ["StructuredChunk", "split_structured_blocks"]
+__all__ = [
+    "StructuredChunk",
+    "deduplicate_layout_noise_chunks",
+    "split_structured_blocks",
+]

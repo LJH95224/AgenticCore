@@ -30,21 +30,55 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import inspect
+import json
 import logging
 import traceback
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select, update
 
 from app.core.async_utils import gather_with_timeout
 from app.core.config import get_settings
-from app.ingest.doc_metadata import DocMetadata, extract_doc_metadata
+from app.ingest.artifacts import (
+    IngestArtifactError,
+    IngestArtifactStore,
+    deserialize_blocks,
+    deserialize_chunks,
+    serialize_blocks,
+    serialize_chunks,
+)
+from app.ingest.checkpoint import (
+    INGEST_CHECKPOINT_KEY,
+    INGEST_STAGE_BM25,
+    INGEST_STAGE_COMPLETED,
+    INGEST_STAGE_DOC_METADATA,
+    INGEST_STAGE_DUAL_LAYER,
+    INGEST_STAGE_EMBEDDED,
+    INGEST_STAGE_MILVUS,
+    INGEST_STAGE_NEO4J,
+    INGEST_STAGE_NER,
+    INGEST_STAGE_PARSED,
+    INGEST_STAGE_SPLIT,
+    INGEST_STAGE_TABLE_DESCRIPTION,
+    can_resume_ingest,
+    read_ingest_checkpoint,
+    record_ingest_stage,
+    reset_after_external_cleanup,
+)
+from app.ingest.doc_metadata import DocMetadata, _parse_metadata, extract_doc_metadata
 from app.ingest.dual_layer import CoarseChunk, generate_coarse_chunks
+from app.ingest.ingest_quality import calculate_ingest_quality
 from app.ingest.parser import ParseError, StructuredBlock, parse_document_structured
-from app.ingest.structured_splitter import StructuredChunk, split_structured_blocks
+from app.ingest.structured_splitter import (
+    StructuredChunk,
+    deduplicate_layout_noise_chunks,
+    split_structured_blocks,
+)
 from app.ingest.table_description import TableDescription, generate_table_descriptions
+from app.kg.entity_normalization import normalize_entities
 from app.kg.writer import (
     bulk_link_entities_to_chunk,
     bulk_upsert_entities,
@@ -94,6 +128,16 @@ MILVUS_BATCH_SIZE = 50
 # NER 并发限制
 NER_CONCURRENCY = 8
 NER_SINGLE_TIMEOUT_SECONDS = 25
+
+
+class NERBatchResult(list[list[dict]]):
+    """保留批量列表兼容性的 NER 结果，并附带批次状态。"""
+
+    def __init__(self, results: list[list[dict]], *, status: str):
+        if status not in {"success", "soft_failed", "skipped"}:
+            raise ValueError(f"未知 NER 批次状态: {status}")
+        super().__init__(results)
+        self.status = status
 
 # Milvus 字段长度上限（防御性截断）
 _MAX_ENTITY_TAG_BYTES = 64
@@ -150,6 +194,7 @@ async def _set_progress(
     entity_count: int | None = None,
     completed_at: datetime | None = None,
     error_message: str | None = None,
+    doc_metadata: dict | None = None,
 ) -> None:
     """更新 kb_files 行的进度字段。"""
     values: dict = {"progress": progress}
@@ -163,12 +208,207 @@ async def _set_progress(
         values["completed_at"] = completed_at
     if error_message is not None:
         values["error_message"] = error_message[:2000]
+    if doc_metadata is not None:
+        values["doc_metadata"] = doc_metadata
 
     async with resources.db() as session:
         await session.execute(
             update(KbFile).where(KbFile.id == file_id).values(**values)
         )
         await session.commit()
+
+
+async def _set_stage_progress(
+    resources: TaskResources,
+    file_id: uuid.UUID,
+    *,
+    progress: int,
+    stage: str,
+    doc_metadata: dict,
+    run_id: str,
+    status: str | None = None,
+    chunk_count: int | None = None,
+    entity_count: int | None = None,
+    artifact: dict[str, Any] | None = None,
+) -> dict:
+    """记录阶段检查点并同步推进度。"""
+    checkpointed_metadata = record_ingest_stage(
+        doc_metadata,
+        stage,
+        run_id=run_id,
+        artifact=artifact,
+    )
+    await _set_progress(
+        resources,
+        file_id,
+        progress=progress,
+        status=status,
+        chunk_count=chunk_count,
+        entity_count=entity_count,
+        doc_metadata=checkpointed_metadata,
+    )
+    return checkpointed_metadata
+
+
+def _read_stage_artifact(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    stage: str,
+) -> Any | None:
+    """读取阶段产物；缺失或校验失败时返回 None 并回退重算。"""
+    reference = checkpoint.get("artifacts", {}).get(stage)
+    if not isinstance(reference, dict):
+        return None
+    try:
+        return store.read_json(reference)
+    except (IngestArtifactError, OSError, ValueError) as exc:
+        logger.warning(
+            "入库阶段产物不可恢复，将重算 stage=%s error_type=%s",
+            stage,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _write_stage_artifact(
+    store: IngestArtifactStore,
+    stage: str,
+    payload: Any,
+) -> dict[str, Any] | None:
+    """持久化阶段产物；磁盘优化失败不阻断入库主链路。"""
+    if not store.source_path.is_file():
+        return None
+    try:
+        return store.write_json(stage, payload)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning(
+            "入库阶段产物写入失败，将继续执行主链路 stage=%s error_type=%s",
+            stage,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _restore_embedding_vectors(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    chunks: list[StructuredChunk],
+) -> tuple[list[list[float]] | None, dict[str, Any] | None]:
+    """仅在 chunk 快照完全一致时恢复已持久化向量。"""
+    payload = _read_stage_artifact(store, checkpoint, INGEST_STAGE_EMBEDDED)
+    reference = checkpoint.get("artifacts", {}).get(INGEST_STAGE_EMBEDDED)
+    if not isinstance(payload, dict) or not isinstance(reference, dict):
+        return None, None
+    try:
+        restored_chunks = deserialize_chunks(payload.get("chunks"))
+        vectors = payload.get("vectors")
+        if serialize_chunks(restored_chunks) != serialize_chunks(chunks):
+            raise IngestArtifactError("Embedding 阶段 chunk 快照不一致")
+        if not isinstance(vectors, list) or len(vectors) != len(chunks):
+            raise IngestArtifactError("Embedding 阶段向量数量不一致")
+        if any(
+            not isinstance(vector, list)
+            or not all(isinstance(value, (int, float)) for value in vector)
+            for vector in vectors
+        ):
+            raise IngestArtifactError("Embedding 阶段向量格式无效")
+        return vectors, reference
+    except (IngestArtifactError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Embedding 阶段产物不可复用，将重新计算 error_type=%s",
+            type(exc).__name__,
+        )
+        return None, None
+
+
+def _restore_doc_metadata(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    *,
+    parsed_artifact: dict[str, Any] | None,
+) -> tuple[DocMetadata | None, dict[str, Any] | None]:
+    """仅在解析产物引用一致时恢复文档元数据。"""
+    payload = _read_stage_artifact(store, checkpoint, INGEST_STAGE_DOC_METADATA)
+    reference = checkpoint.get("artifacts", {}).get(INGEST_STAGE_DOC_METADATA)
+    if not isinstance(payload, dict) or not isinstance(reference, dict):
+        return None, None
+    try:
+        if not isinstance(parsed_artifact, dict) or payload.get("parsed_artifact") != parsed_artifact:
+            raise IngestArtifactError("文档元数据输入解析快照不一致")
+        metadata_payload = payload.get("metadata")
+        if not isinstance(metadata_payload, dict):
+            raise IngestArtifactError("文档元数据阶段产物字段无效")
+        metadata = _parse_metadata(
+            json.dumps(metadata_payload, ensure_ascii=False, sort_keys=True)
+        )
+        if metadata is None:
+            raise IngestArtifactError("文档元数据阶段产物无法解析")
+        return metadata, reference
+    except (IngestArtifactError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "文档元数据阶段产物不可复用，将重新提取 error_type=%s",
+            type(exc).__name__,
+        )
+        return None, None
+
+
+def _restore_ner_entities(
+    store: IngestArtifactStore,
+    checkpoint: dict,
+    *,
+    dual_artifact: dict[str, Any] | None,
+    fine_chunks: list[StructuredChunk],
+) -> tuple[NERBatchResult | None, dict[str, Any] | None]:
+    """仅恢复绑定双层索引输入且完整成功的 NER 产物。"""
+    payload = _read_stage_artifact(store, checkpoint, INGEST_STAGE_NER)
+    reference = checkpoint.get("artifacts", {}).get(INGEST_STAGE_NER)
+    if not isinstance(payload, dict) or not isinstance(reference, dict):
+        return None, None
+    try:
+        if payload.get("status") != "success":
+            raise IngestArtifactError("NER 阶段产物不是完整成功结果")
+        if payload.get("dual_artifact") != dual_artifact:
+            raise IngestArtifactError("NER 阶段输入双层索引快照不一致")
+        restored_chunks = deserialize_chunks(payload.get("fine_chunks"))
+        if serialize_chunks(restored_chunks) != serialize_chunks(fine_chunks):
+            raise IngestArtifactError("NER 阶段输入切片快照不一致")
+
+        raw_chunk_entities = payload.get("chunk_entities")
+        if not isinstance(raw_chunk_entities, list) or len(raw_chunk_entities) != len(fine_chunks):
+            raise IngestArtifactError("NER 阶段实体数量与切片数量不一致")
+        chunk_entities: list[list[dict]] = []
+        for chunk_entity_list in raw_chunk_entities:
+            if not isinstance(chunk_entity_list, list):
+                raise IngestArtifactError("NER 阶段实体列表格式无效")
+            normalized_input: list[dict] = []
+            for entity in chunk_entity_list:
+                if not isinstance(entity, dict):
+                    raise IngestArtifactError("NER 阶段实体格式无效")
+                name = entity.get("name")
+                entity_type = entity.get("type")
+                if not isinstance(name, str) or not name.strip():
+                    raise IngestArtifactError("NER 阶段实体名称无效")
+                if not isinstance(entity_type, str) or not entity_type.strip():
+                    raise IngestArtifactError("NER 阶段实体类型无效")
+                aliases = entity.get("aliases", [])
+                if aliases is None:
+                    aliases = []
+                if not isinstance(aliases, list) or any(
+                    not isinstance(alias, str) or not alias.strip()
+                    for alias in aliases
+                ):
+                    raise IngestArtifactError("NER 阶段实体别名格式无效")
+                normalized_input.append(
+                    {"name": name, "type": entity_type, "aliases": aliases}
+                )
+            chunk_entities.append(normalize_entities(normalized_input))
+        return NERBatchResult(chunk_entities, status="success"), reference
+    except (IngestArtifactError, TypeError, ValueError) as exc:
+        logger.warning(
+            "NER 阶段产物不可复用，将重新抽取 error_type=%s",
+            type(exc).__name__,
+        )
+        return None, None
 
 
 async def _load_file_record(
@@ -195,17 +435,34 @@ async def _load_file_record(
     return f, kb
 
 
-async def _bump_kb_chunk_count(
-    resources: TaskResources, kb_id: uuid.UUID, delta: int
+async def _record_milvus_commit(
+    resources: TaskResources,
+    file_id: uuid.UUID,
+    kb_id: uuid.UUID,
+    *,
+    old_chunk_count: int,
+    new_chunk_count: int,
+    doc_metadata: dict,
 ) -> None:
-    """原子地把 KB.chunk_count += delta。"""
-    if delta == 0:
-        return
+    """原子记录 Milvus 阶段、文件切片数和 KB 冗余计数。"""
     async with resources.db() as session:
+        await session.execute(
+            update(KbFile)
+            .where(KbFile.id == file_id)
+            .values(
+                progress=PROGRESS_MILVUS,
+                chunk_count=new_chunk_count,
+                doc_metadata=doc_metadata,
+            )
+        )
         await session.execute(
             update(KnowledgeBase)
             .where(KnowledgeBase.id == kb_id)
-            .values(chunk_count=KnowledgeBase.chunk_count + delta)
+            .values(
+                chunk_count=KnowledgeBase.chunk_count
+                - old_chunk_count
+                + new_chunk_count
+            )
         )
         await session.commit()
 
@@ -318,6 +575,25 @@ def _step_split_structured(
     return chunks
 
 
+def _merge_extraction_metadata(
+    chunks: list[StructuredChunk],
+) -> tuple[str, float | None, bool]:
+    """合并一组 chunk 的来源与 OCR 质量信息。"""
+    sources = {chunk.extraction_source for chunk in chunks}
+    if len(sources) == 1:
+        extraction_source = sources.pop()
+    else:
+        extraction_source = "mixed"
+    confidences = [
+        chunk.ocr_confidence for chunk in chunks if chunk.ocr_confidence is not None
+    ]
+    return (
+        extraction_source,
+        min(confidences) if confidences else None,
+        any(chunk.ocr_low_quality for chunk in chunks),
+    )
+
+
 async def _step_table_description(
     fine_chunks: list[StructuredChunk],
     *,
@@ -340,6 +616,9 @@ async def _step_table_description(
     base_index = len(fine_chunks)
     for offset, desc in enumerate(descriptions):
         parent = fine_chunks[desc.parent_index]
+        extraction_source, ocr_confidence, ocr_low_quality = _merge_extraction_metadata(
+            [parent]
+        )
         parent_chunk_id_int = _make_chunk_id_int(document_id, parent.index)
         td_chunks.append(
             StructuredChunk(
@@ -352,6 +631,9 @@ async def _step_table_description(
                 position_index=parent.position_index,
                 parent_chunk_id=str(parent_chunk_id_int),
                 is_summary=False,
+                extraction_source=extraction_source,
+                ocr_confidence=ocr_confidence,
+                ocr_low_quality=ocr_low_quality,
             )
         )
     return td_chunks
@@ -389,6 +671,10 @@ async def _step_dual_layer_index(
     for offset, ci in enumerate(coarse_intermediates):
         coarse_idx = base_index + offset
         coarse_chunk_id_int = _make_chunk_id_int(document_id, coarse_idx)
+        source_chunks = [fine_chunks[i] for i in ci.parent_indices]
+        extraction_source, ocr_confidence, ocr_low_quality = _merge_extraction_metadata(
+            source_chunks
+        )
         coarse_chunks.append(
             StructuredChunk(
                 chunk_id=str(uuid.uuid4().hex),
@@ -401,6 +687,9 @@ async def _step_dual_layer_index(
                 position_index=fine_chunks[ci.parent_indices[0]].position_index,
                 parent_chunk_id=None,  # 粗 chunk 自身是 parent
                 is_summary=True,
+                extraction_source=extraction_source,
+                ocr_confidence=ocr_confidence,
+                ocr_low_quality=ocr_low_quality,
             )
         )
         # 回填子 chunk 的 parent_chunk_id
@@ -426,23 +715,34 @@ async def _step_doc_metadata(
     *,
     file_record: KbFile,
     blocks: list[StructuredBlock],
+    doc_metadata: dict | None = None,
+    precomputed: DocMetadata | None = None,
 ) -> DocMetadata | None:
     """Step 6: 文档元数据提取（IDP-05）。
 
     成功时把 ``doc_metadata`` JSONB 与 ``summary_brief`` 写入 ``kb_files`` 表；
     失败软降级（保留两个字段为 None）。
     """
-    meta = await extract_doc_metadata(blocks)
+    meta = precomputed if precomputed is not None else await extract_doc_metadata(blocks)
     if meta is None:
         logger.warning("IDP-05 文档元数据为空（已软失败），跳过 PG 写入 file_id=%s", file_record.id)
         return None
 
     async with resources.db() as session:
+        metadata_payload = meta.to_dict()
+        if doc_metadata:
+            metadata_payload.update(
+                {
+                    key: value
+                    for key, value in doc_metadata.items()
+                    if key.startswith("_")
+                }
+            )
         await session.execute(
             update(KbFile)
             .where(KbFile.id == file_record.id)
             .values(
-                doc_metadata=meta.to_dict(),
+                doc_metadata=metadata_payload,
                 summary_brief=meta.summary_brief,
             )
         )
@@ -536,6 +836,9 @@ def _step_milvus_write_v2(
                     "chunk_index": chunk.index,
                     "ingested_at": _utc_now_iso(),
                     "content_truncated": content != chunk.content,
+                    "extraction_source": chunk.extraction_source,
+                    "ocr_confidence": chunk.ocr_confidence,
+                    "ocr_low_quality": chunk.ocr_low_quality,
                 },
                 "kb_id": str(kb.id),
                 # 新增字段
@@ -564,46 +867,76 @@ def _step_milvus_write_v2(
     )
 
 
-async def _step_ner(chunks: list[StructuredChunk]) -> list[list[dict]]:
-    """Step 9: NER 实体抽取 → 写入 Neo4j（软失败）。"""
+async def _step_ner(chunks: list[StructuredChunk]) -> NERBatchResult:
+    """Step 9: NER 实体抽取 → 写入 Neo4j（软失败）。
+
+    大文档按配置批次调度，避免一次性创建所有 chunk 的协程和请求。
+    """
     settings = get_settings()
     if settings.skip_ner:
         logger.warning("SKIP_NER=true 跳过实体抽取（共 %d chunks）", len(chunks))
-        return [[] for _ in chunks]
+        return NERBatchResult([[] for _ in chunks], status="skipped")
 
     from app.kg.ner import run_ner
 
     sem = asyncio.Semaphore(NER_CONCURRENCY)
     total = len(chunks)
     completed = 0
+    all_successful = True
+    batch_size = max(1, int(getattr(settings, "ingest_ner_batch_size", 32)))
 
     async def _safe_ner(idx: int, text: str) -> list[dict]:
-        nonlocal completed
+        nonlocal all_successful, completed
         async with sem:
             try:
                 result = await asyncio.wait_for(
                     run_ner(text), timeout=NER_SINGLE_TIMEOUT_SECONDS
                 )
-            except asyncio.TimeoutError:
+                if getattr(result, "status", "success") != "success":
+                    all_successful = False
+            except TimeoutError:
                 logger.warning("NER 超时（软失败） chunk_idx=%d", idx)
+                all_successful = False
                 result = []
             except Exception as e:  # noqa: BLE001
                 logger.warning("NER 调用失败（软失败） chunk_idx=%d: %s", idx, e)
+                all_successful = False
                 result = []
             completed += 1
             if (completed * 10) // total != ((completed - 1) * 10) // total or completed % 10 == 0:
                 logger.info("NER 进度: %d/%d (%.0f%%)", completed, total, completed / total * 100)
-            return result
+            return list(result)
 
-    try:
-        return await gather_with_timeout(
-            [_safe_ner(i, c.content) for i, c in enumerate(chunks)],
-            timeout_s=max(NER_SINGLE_TIMEOUT_SECONDS + 5, len(chunks) * NER_SINGLE_TIMEOUT_SECONDS / NER_CONCURRENCY + 5),
-            label="ingest_ner",
+    results: list[list[dict]] = [[] for _ in chunks]
+    for batch_start in range(0, total, batch_size):
+        batch_end = min(batch_start + batch_size, total)
+        batch_tasks = [
+            _safe_ner(i, chunks[i].content) for i in range(batch_start, batch_end)
+        ]
+        batch_timeout = max(
+            NER_SINGLE_TIMEOUT_SECONDS + 5,
+            (batch_end - batch_start) * NER_SINGLE_TIMEOUT_SECONDS / NER_CONCURRENCY + 5,
         )
-    except asyncio.TimeoutError:
-        logger.warning("NER 整组超时（软失败），返回空实体 chunks=%d", len(chunks))
-        return [[] for _ in chunks]
+        try:
+            batch_results = await gather_with_timeout(
+                batch_tasks,
+                timeout_s=batch_timeout,
+                label=f"ingest_ner_batch_{batch_start // batch_size + 1}",
+            )
+        except TimeoutError:
+            logger.warning(
+                "NER 批次超时（软失败），batch_start=%d batch_count=%d",
+                batch_start,
+                batch_end - batch_start,
+            )
+            all_successful = False
+            continue
+        results[batch_start:batch_end] = batch_results
+
+    return NERBatchResult(
+        results,
+        status="success" if all_successful else "soft_failed",
+    )
 
 
 def _step_bm25_auto() -> None:
@@ -625,57 +958,390 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
     kb_id = uuid.UUID(kb_id_str)
 
     async with task_resources() as resources:
-        # Step 1: 标记 processing
-        await _set_progress(
-            resources, file_id, progress=PROGRESS_START, status=FILE_STATUS_PROCESSING
-        )
         file_record, kb = await _load_file_record(resources, file_id)
         if file_record.kb_id != kb_id:
             raise ValueError(
                 f"file_id={file_id} 实际 kb_id={file_record.kb_id} 与传入 {kb_id} 不一致"
             )
 
+        # 检查点保存阶段引用，文档内容放在上传文件目录下的中间产物目录。
+        ingest_metadata = dict(file_record.doc_metadata or {})
+        checkpoint = read_ingest_checkpoint(ingest_metadata)
+        can_resume = can_resume_ingest(file_record.status, ingest_metadata)
+        run_id = checkpoint["run_id"] if can_resume else uuid.uuid4().hex
+        if not can_resume:
+            ingest_metadata.pop(INGEST_CHECKPOINT_KEY, None)
+        artifact_store = IngestArtifactStore(file_record.file_path, run_id=run_id)
+
+        # Step 1: 标记 processing
+        await _set_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_START,
+            status=FILE_STATUS_PROCESSING,
+            doc_metadata=ingest_metadata,
+        )
+
+        # Step 2/3: 优先恢复切片快照，其次恢复解析快照，最后读取原文件重算。
+        parsed_payload = (
+            _read_stage_artifact(artifact_store, checkpoint, INGEST_STAGE_PARSED)
+            if can_resume
+            else None
+        )
+        split_payload = (
+            _read_stage_artifact(artifact_store, checkpoint, INGEST_STAGE_SPLIT)
+            if can_resume
+            else None
+        )
+        blocks: list[StructuredBlock] | None = None
+        fine_chunks: list[StructuredChunk] | None = None
+        deduplicated_layout_noise_count = 0
+        parsed_artifact: dict[str, Any] | None = None
+        split_artifact: dict[str, Any] | None = None
+
+        if isinstance(split_payload, dict):
+            try:
+                restored_blocks = deserialize_blocks(split_payload.get("blocks"))
+                restored_chunks = deserialize_chunks(split_payload.get("fine_chunks"))
+                if not restored_blocks or not restored_chunks:
+                    raise IngestArtifactError("切片阶段产物为空")
+                blocks = restored_blocks
+                fine_chunks = restored_chunks
+                deduplicated_layout_noise_count = int(
+                    split_payload.get("deduplicated_layout_noise_count", 0)
+                )
+                split_artifact = checkpoint.get("artifacts", {}).get(INGEST_STAGE_SPLIT)
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "切片阶段产物字段无效，将回退到解析阶段 error_type=%s",
+                    type(exc).__name__,
+                )
+
+        if blocks is None and parsed_payload is not None:
+            try:
+                restored_blocks = deserialize_blocks(parsed_payload)
+                if restored_blocks:
+                    blocks = restored_blocks
+                    parsed_artifact = checkpoint.get("artifacts", {}).get(
+                        INGEST_STAGE_PARSED
+                    )
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "解析阶段产物字段无效，将回退到原文件解析 error_type=%s",
+                    type(exc).__name__,
+                )
+
         # Step 2: 结构感知解析（IDP-01）
-        blocks = await _step_parse_structured(file_record)
-        await _set_progress(resources, file_id, progress=PROGRESS_PARSED)
+        if blocks is None:
+            blocks = await _step_parse_structured(file_record)
+            parsed_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_PARSED,
+                serialize_blocks(blocks),
+            )
+        elif parsed_artifact is None:
+            parsed_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_PARSED,
+                serialize_blocks(blocks),
+            )
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_PARSED,
+            stage=INGEST_STAGE_PARSED,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+            artifact=parsed_artifact,
+        )
 
         # Step 3: 结构感知切片（IDP-02）
-        fine_chunks = _step_split_structured(blocks, kb)
-        await _set_progress(resources, file_id, progress=PROGRESS_SPLIT)
+        if fine_chunks is None:
+            fine_chunks = _step_split_structured(blocks, kb)
+            fine_chunks, deduplicated_layout_noise_count = deduplicate_layout_noise_chunks(
+                fine_chunks
+            )
+            if deduplicated_layout_noise_count:
+                logger.info(
+                    "已移除 PDF 布局噪声重复 chunk file_id=%s count=%d",
+                    file_id,
+                    deduplicated_layout_noise_count,
+                )
+            split_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_SPLIT,
+                {
+                    "blocks": serialize_blocks(blocks),
+                    "fine_chunks": serialize_chunks(fine_chunks),
+                    "deduplicated_layout_noise_count": deduplicated_layout_noise_count,
+                },
+            )
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_SPLIT,
+            stage=INGEST_STAGE_SPLIT,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+            artifact=split_artifact,
+        )
 
         document_id = str(file_record.id)
 
+        table_payload = (
+            _read_stage_artifact(
+                artifact_store,
+                checkpoint,
+                INGEST_STAGE_TABLE_DESCRIPTION,
+            )
+            if can_resume
+            else None
+        )
+        dual_payload = (
+            _read_stage_artifact(artifact_store, checkpoint, INGEST_STAGE_DUAL_LAYER)
+            if can_resume
+            else None
+        )
+        td_chunks: list[StructuredChunk] | None = None
+        coarse_chunks: list[StructuredChunk] | None = None
+        table_artifact: dict[str, Any] | None = None
+        dual_artifact: dict[str, Any] | None = None
+
+        if isinstance(dual_payload, dict):
+            try:
+                input_fine_chunks = deserialize_chunks(
+                    dual_payload.get("input_fine_chunks", dual_payload.get("fine_chunks"))
+                )
+                restored_fine_chunks = deserialize_chunks(dual_payload.get("fine_chunks"))
+                restored_td_chunks = deserialize_chunks(dual_payload.get("td_chunks"))
+                restored_coarse_chunks = deserialize_chunks(
+                    dual_payload.get("coarse_chunks")
+                )
+                if serialize_chunks(input_fine_chunks) != serialize_chunks(fine_chunks):
+                    raise IngestArtifactError("双层索引输入切片快照不一致")
+                fine_chunks = restored_fine_chunks
+                td_chunks = restored_td_chunks
+                coarse_chunks = restored_coarse_chunks
+                dual_artifact = checkpoint.get("artifacts", {}).get(
+                    INGEST_STAGE_DUAL_LAYER
+                )
+                table_artifact = checkpoint.get("artifacts", {}).get(
+                    INGEST_STAGE_TABLE_DESCRIPTION
+                )
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "双层索引阶段产物不可复用，将回退重算 error_type=%s",
+                    type(exc).__name__,
+                )
+
+        if td_chunks is None and isinstance(table_payload, dict):
+            try:
+                restored_fine_chunks = deserialize_chunks(table_payload.get("fine_chunks"))
+                restored_td_chunks = deserialize_chunks(table_payload.get("td_chunks"))
+                if serialize_chunks(restored_fine_chunks) != serialize_chunks(fine_chunks):
+                    raise IngestArtifactError("表格描述输入切片快照不一致")
+                td_chunks = restored_td_chunks
+                table_artifact = checkpoint.get("artifacts", {}).get(
+                    INGEST_STAGE_TABLE_DESCRIPTION
+                )
+            except (IngestArtifactError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "表格描述阶段产物不可复用，将回退重算 error_type=%s",
+                    type(exc).__name__,
+                )
+
         # Step 4: 表格描述生成（IDP-03）—— 软失败：单张表 LLM 失败不影响其他
-        td_chunks = await _step_table_description(fine_chunks, document_id=document_id)
-        await _set_progress(resources, file_id, progress=PROGRESS_TABLE_DESC)
+        if td_chunks is None:
+            td_chunks = await _step_table_description(fine_chunks, document_id=document_id)
+        if table_artifact is None:
+            table_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_TABLE_DESCRIPTION,
+                {
+                    "fine_chunks": serialize_chunks(fine_chunks),
+                    "td_chunks": serialize_chunks(td_chunks),
+                },
+            )
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_TABLE_DESC,
+            stage=INGEST_STAGE_TABLE_DESCRIPTION,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+            artifact=table_artifact,
+        )
 
         # Step 5: 双层索引（IDP-04）—— 同时回填 fine_chunks 的 parent_chunk_id
-        fine_chunks, coarse_chunks = await _step_dual_layer_index(
-            fine_chunks,
-            td_chunk_count=len(td_chunks),
-            document_id=document_id,
+        input_fine_chunks = fine_chunks
+        if coarse_chunks is None:
+            fine_chunks, coarse_chunks = await _step_dual_layer_index(
+                fine_chunks,
+                td_chunk_count=len(td_chunks),
+                document_id=document_id,
+            )
+        if dual_artifact is None:
+            dual_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_DUAL_LAYER,
+                {
+                    "input_fine_chunks": serialize_chunks(input_fine_chunks),
+                    "fine_chunks": serialize_chunks(fine_chunks),
+                    "td_chunks": serialize_chunks(td_chunks),
+                    "coarse_chunks": serialize_chunks(coarse_chunks),
+                },
+            )
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_SUMMARY,
+            stage=INGEST_STAGE_DUAL_LAYER,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+            artifact=dual_artifact,
         )
-        await _set_progress(resources, file_id, progress=PROGRESS_SUMMARY)
 
         # Step 6: 文档元数据提取（IDP-05）—— 软失败：失败时 doc_metadata 留空
-        await _step_doc_metadata(resources, file_record=file_record, blocks=blocks)
-        await _set_progress(resources, file_id, progress=PROGRESS_DOC_META)
+        metadata_result: DocMetadata | None = None
+        metadata_artifact: dict[str, Any] | None = None
+        if can_resume:
+            metadata_result, metadata_artifact = _restore_doc_metadata(
+                artifact_store,
+                checkpoint,
+                parsed_artifact=parsed_artifact,
+            )
+        if metadata_result is not None:
+            # 恢复结果仍写回 PG，确保外部清理或人工修复后状态一致。
+            metadata_result = await _step_doc_metadata(
+                resources,
+                file_record=file_record,
+                blocks=blocks,
+                doc_metadata=ingest_metadata,
+                precomputed=metadata_result,
+            )
+        else:
+            metadata_result = await _step_doc_metadata(
+                resources,
+                file_record=file_record,
+                blocks=blocks,
+                doc_metadata=ingest_metadata,
+            )
+            if metadata_result is not None:
+                metadata_artifact = _write_stage_artifact(
+                    artifact_store,
+                    INGEST_STAGE_DOC_METADATA,
+                    {
+                        "parsed_artifact": parsed_artifact,
+                        "metadata": {
+                            **metadata_result.to_dict(),
+                            "summary_brief": metadata_result.summary_brief,
+                        },
+                    },
+                )
+
+        # 质量报告只观察和记录，不因单个文档超门槛而阻断主链路。
+        quality_report = calculate_ingest_quality(
+            blocks,
+            fine_chunks,
+            deduplicated_layout_noise_count=deduplicated_layout_noise_count,
+        )
+        if not quality_report.quality_passed:
+            logger.warning(
+                "入库质量指标未达标 file_id=%s failures=%s",
+                file_id,
+                ",".join(quality_report.quality_failures),
+            )
+        quality_metadata = dict(ingest_metadata)
+        if metadata_result is not None:
+            quality_metadata.update(metadata_result.to_dict())
+        quality_metadata["_ingest_quality"] = quality_report.to_dict()
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_DOC_META,
+            stage=INGEST_STAGE_DOC_METADATA,
+            doc_metadata=quality_metadata,
+            run_id=run_id,
+            artifact=metadata_artifact,
+        )
 
         # 合并三类 chunk 后续 embedding / Milvus / NER 步骤共用此列表
         # 顺序：fine（含已回填 parent_chunk_id）→ table_description → coarse
         chunks = fine_chunks + td_chunks + coarse_chunks
 
         # Step 7: 批量向量嵌入（自然包含三类 chunk）
-        vectors = await _step_embed(chunks)
-        await _set_progress(resources, file_id, progress=PROGRESS_EMBEDDED)
+        vectors: list[list[float]] | None = None
+        embedded_artifact: dict[str, Any] | None = None
+        if can_resume:
+            vectors, embedded_artifact = _restore_embedding_vectors(
+                artifact_store,
+                checkpoint,
+                chunks,
+            )
+            if vectors is not None:
+                logger.info("复用已持久化 Embedding 向量 file_id=%s", file_id)
+        if vectors is None:
+            vectors = await _step_embed(chunks)
+            embedded_artifact = _write_stage_artifact(
+                artifact_store,
+                INGEST_STAGE_EMBEDDED,
+                {
+                    "chunks": serialize_chunks(chunks),
+                    "vectors": vectors,
+                },
+            )
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_EMBEDDED,
+            stage=INGEST_STAGE_EMBEDDED,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+            artifact=embedded_artifact,
+        )
         logger.info("embedding 完成 file_id=%s vectors=%d", file_id, len(vectors))
 
         # Step 9: NER —— 仅对 fine_chunks 跑（粗粒度摘要 + 表格描述都是合成文本，
         # 不应抽出新实体）。给 td/coarse 补空 entities 列表，对齐 zip 长度。
-        chunk_entities_fine = await _step_ner(fine_chunks)
+        ner_result: NERBatchResult | None = None
+        ner_artifact: dict[str, Any] | None = None
+        if can_resume:
+            ner_result, ner_artifact = _restore_ner_entities(
+                artifact_store,
+                checkpoint,
+                dual_artifact=dual_artifact,
+                fine_chunks=fine_chunks,
+            )
+        if ner_result is None:
+            ner_result = await _step_ner(fine_chunks)
+            if getattr(ner_result, "status", "unknown") == "success":
+                ner_artifact = _write_stage_artifact(
+                    artifact_store,
+                    INGEST_STAGE_NER,
+                    {
+                        "status": "success",
+                        "dual_artifact": dual_artifact,
+                        "fine_chunks": serialize_chunks(fine_chunks),
+                        "chunk_entities": [list(entities) for entities in ner_result],
+                    },
+                )
+        chunk_entities_fine = [list(entities) for entities in ner_result]
         entity_count_total = sum(len(es) for es in chunk_entities_fine)
         chunk_entities = (
             chunk_entities_fine + [[] for _ in td_chunks] + [[] for _ in coarse_chunks]
+        )
+        ner_metadata = dict(ingest_metadata)
+        ner_metadata["_ingest_ner"] = {
+            "status": getattr(ner_result, "status", "unknown"),
+            "fine_chunk_count": len(fine_chunks),
+            "entity_count": entity_count_total,
+        }
+        ingest_metadata = record_ingest_stage(
+            ner_metadata,
+            INGEST_STAGE_NER,
+            run_id=run_id,
+            artifact=ner_artifact,
+            clear_artifact=ner_artifact is None,
         )
 
         # Step 8: Milvus V2 写入（携带 entity_tags + 结构元数据 + parent_chunk_id + is_summary）
@@ -688,17 +1354,31 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             vectors=vectors,
             chunk_entities=chunk_entities,
         )
-        await _set_progress(
-            resources, file_id, progress=PROGRESS_MILVUS, chunk_count=len(chunks)
+        ingest_metadata = record_ingest_stage(
+            ingest_metadata,
+            INGEST_STAGE_MILVUS,
+            run_id=run_id,
         )
-        await _bump_kb_chunk_count(resources, kb_id, delta=len(chunks))
+        await _record_milvus_commit(
+            resources,
+            file_id,
+            kb_id,
+            old_chunk_count=int(file_record.chunk_count or 0),
+            new_chunk_count=len(chunks),
+            doc_metadata=ingest_metadata,
+        )
 
         # Step 9 progress 锚点
         await _set_progress(
-            resources, file_id, progress=PROGRESS_NER, entity_count=entity_count_total
+            resources,
+            file_id,
+            progress=PROGRESS_NER,
+            entity_count=entity_count_total,
+            doc_metadata=ingest_metadata,
         )
 
         # Step 9b: Neo4j 写入（软失败）
+        neo4j_error: Exception | None = None
         try:
             written_entity_count = await _step_neo4j_write(
                 resources,
@@ -709,15 +1389,32 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("Neo4j 写入失败（软失败） file_id=%s: %s", file_id, e)
-            await _mark_neo4j_degraded(resources, file_id, e)
+            neo4j_error = e
             written_entity_count = 0
+        ingest_metadata = record_ingest_stage(
+            ingest_metadata,
+            INGEST_STAGE_NEO4J,
+            run_id=run_id,
+        )
 
         # Step 10: BM25 稀疏向量确认（V2 Schema BM25 Function 已在 Step 8 自动生成）
         _step_bm25_auto()
-        await _set_progress(resources, file_id, progress=PROGRESS_BM25)
+        ingest_metadata = await _set_stage_progress(
+            resources,
+            file_id,
+            progress=PROGRESS_BM25,
+            stage=INGEST_STAGE_BM25,
+            doc_metadata=ingest_metadata,
+            run_id=run_id,
+        )
 
         # Step 11: 完成
         completed_at = datetime.now(timezone.utc)
+        ingest_metadata = record_ingest_stage(
+            ingest_metadata,
+            INGEST_STAGE_COMPLETED,
+            run_id=run_id,
+        )
         await _set_progress(
             resources,
             file_id,
@@ -725,7 +1422,10 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             status=FILE_STATUS_COMPLETED,
             completed_at=completed_at,
             entity_count=written_entity_count,
+            doc_metadata=ingest_metadata,
         )
+        if neo4j_error is not None:
+            await _mark_neo4j_degraded(resources, file_id, neo4j_error)
 
         return {
             "file_id": file_id_str,
@@ -736,6 +1436,7 @@ async def _main(file_id_str: str, kb_id_str: str) -> dict:
             "coarse_chunk_count": len(coarse_chunks),
             "entity_count": written_entity_count,
             "block_types": list({c.block_type for c in chunks}),
+            "ingest_quality": quality_report.to_dict(),
             "status": FILE_STATUS_COMPLETED,
         }
 
@@ -782,25 +1483,53 @@ async def _step_neo4j_write(
     # 实体 + 关系
     entity_rows: list[dict] = []
     link_rows: list[dict] = []
-    seen_entities: set[tuple[str, str]] = set()
+    entity_rows_by_key: dict[tuple[str, str], dict] = {}
+    seen_links: set[tuple[str, str, str, int]] = set()
 
-    for chunk, ents in zip(chunks, chunk_entities):
+    for chunk, raw_ents in zip(chunks, chunk_entities, strict=False):
         chunk_id = _make_chunk_id_int(document_id, chunk.index)
+        ents = normalize_entities(
+            raw_ents,
+            aliases=getattr(settings, "kg_entity_aliases", None) or {},
+        )
         for e in ents:
             name = (e.get("name") or "").strip()
             etype = (e.get("type") or "").strip()
             if not name or not etype:
                 continue
             name = _truncate_utf8(name, _MAX_ENTITY_TAG_BYTES)
+            aliases: list[str] = []
+            for raw_alias in e.get("aliases") or []:
+                alias = _truncate_utf8(str(raw_alias).strip(), _MAX_ENTITY_TAG_BYTES)
+                if alias and alias != name and alias not in aliases:
+                    aliases.append(alias)
             key = (name, etype)
-            if key not in seen_entities:
-                seen_entities.add(key)
-                entity_rows.append(
-                    {"name": name, "type": etype, "document_id": document_id, "kb_id": kb_id_str}
+            row = entity_rows_by_key.get(key)
+            if row is None:
+                row = {
+                    "name": name,
+                    "type": etype,
+                    "document_id": document_id,
+                    "kb_id": kb_id_str,
+                    "aliases": aliases,
+                }
+                entity_rows_by_key[key] = row
+                entity_rows.append(row)
+            else:
+                for alias in aliases:
+                    if alias not in row["aliases"]:
+                        row["aliases"].append(alias)
+            link_key = (name, etype, document_id, chunk_id)
+            if link_key not in seen_links:
+                seen_links.add(link_key)
+                link_rows.append(
+                    {
+                        "name": name,
+                        "type": etype,
+                        "document_id": document_id,
+                        "chunk_id": chunk_id,
+                    }
                 )
-            link_rows.append(
-                {"name": name, "type": etype, "document_id": document_id, "chunk_id": chunk_id}
-            )
 
     if not entity_rows:
         return 0
@@ -809,7 +1538,8 @@ async def _step_neo4j_write(
     UNWIND $rows AS row
     MERGE (e:Entity {name: row.name, type: row.type})
     ON CREATE SET e.document_ids = [row.document_id],
-                  e.kb_ids = [row.kb_id]
+                  e.kb_ids = [row.kb_id],
+                  e.aliases = coalesce(row.aliases, [])
     ON MATCH SET e.document_ids =
         CASE
             WHEN row.document_id IN coalesce(e.document_ids, [])
@@ -821,7 +1551,15 @@ async def _step_neo4j_write(
             WHEN row.kb_id IN coalesce(e.kb_ids, [])
             THEN e.kb_ids
             ELSE coalesce(e.kb_ids, []) + row.kb_id
-        END
+        END,
+        e.aliases = reduce(
+            alias_acc = coalesce(e.aliases, []),
+            alias IN coalesce(row.aliases, []) |
+            CASE
+                WHEN alias IN alias_acc THEN alias_acc
+                ELSE alias_acc + alias
+            END
+        )
     RETURN count(e) AS n
     """.strip()
 
@@ -934,13 +1672,25 @@ async def _mark_failed_safe(file_id: str, *, kb_id: str, error_message: str) -> 
         await _cleanup_milvus_chunks_for_file(resources, kb_uuid, file_uuid)
         await _cleanup_neo4j_document_for_file(resources, kb_uuid, file_uuid)
         async with resources.db() as session:
+            result = await session.execute(
+                select(KbFile).where(KbFile.id == file_uuid)
+            )
+            row = None
+            if result is not None:
+                row = result.scalar_one_or_none()
+                if inspect.isawaitable(row):
+                    row = await row
+            values = {
+                "status": FILE_STATUS_FAILED,
+                "error_message": error_message[:2000],
+            }
+            current_metadata = getattr(row, "doc_metadata", None)
+            if isinstance(current_metadata, dict) and INGEST_CHECKPOINT_KEY in current_metadata:
+                values["doc_metadata"] = reset_after_external_cleanup(current_metadata)
             await session.execute(
                 update(KbFile)
                 .where(KbFile.id == file_uuid)
-                .values(
-                    status=FILE_STATUS_FAILED,
-                    error_message=error_message[:2000],
-                )
+                .values(**values)
             )
             await session.commit()
 

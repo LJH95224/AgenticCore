@@ -25,6 +25,43 @@ from app.core.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+def _register_embedding_cost_mapping(settings: Any) -> None:
+    """按显式配置注册 LiteLLM 的 Embedding 成本映射。
+
+    LiteLLM 内置价格表不一定包含第三方 OpenAI 兼容模型。价格未配置时保持
+    LiteLLM 的未知成本语义；注册失败也不能阻断向量请求。
+    """
+    model = settings.embedding_model
+    input_cost = settings.embedding_input_cost_per_token
+    if not model or input_cost is None:
+        return
+
+    existing = litellm.model_cost.get(model) or {}
+    if (
+        existing.get("input_cost_per_token") == input_cost
+        and existing.get("output_cost_per_token") == 0.0
+        and existing.get("mode") == "embedding"
+    ):
+        return
+
+    try:
+        litellm.register_model(
+            {
+                model: {
+                    "input_cost_per_token": input_cost,
+                    "output_cost_per_token": 0.0,
+                    "mode": "embedding",
+                }
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Embedding 成本映射注册失败（不阻断请求）: model=%s error_type=%s",
+            model,
+            type(exc).__name__,
+        )
+
+
 def _build_kwargs(input_texts: list[str]) -> dict[str, Any]:
     """拼装 litellm.aembedding 的请求参数。"""
     settings = get_settings()
@@ -75,6 +112,7 @@ async def aembed_texts(texts: list[str]) -> list[list[float]]:
 
     settings = get_settings()
     kwargs = _build_kwargs(texts)
+    _register_embedding_cost_mapping(settings)
 
     t0 = time.perf_counter()
     logger.info(

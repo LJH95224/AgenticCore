@@ -17,6 +17,24 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.ingest.artifacts import (
+    IngestArtifactStore,
+    serialize_blocks,
+    serialize_chunks,
+)
+from app.ingest.checkpoint import (
+    INGEST_STAGE_COMPLETED,
+    INGEST_STAGE_DOC_METADATA,
+    INGEST_STAGE_DUAL_LAYER,
+    INGEST_STAGE_EMBEDDED,
+    INGEST_STAGE_NER,
+    INGEST_STAGE_PARSED,
+    INGEST_STAGE_SPLIT,
+    INGEST_STAGE_TABLE_DESCRIPTION,
+    read_ingest_checkpoint,
+    record_ingest_stage,
+)
+from app.ingest.doc_metadata import DocMetadata
 from app.ingest.parser import ParseError, StructuredBlock
 from app.ingest.splitter import Chunk
 from app.ingest.structured_splitter import StructuredChunk
@@ -251,7 +269,8 @@ def patched_pipeline(monkeypatch):
     async def _noop_dual_layer(fine_chunks, *, td_chunk_count, document_id):
         return fine_chunks, []
 
-    async def _noop_doc_meta(resources, *, file_record, blocks):
+    async def _noop_doc_meta(resources, *, file_record, blocks, doc_metadata=None):
+        del doc_metadata
         return None
 
     monkeypatch.setattr(ingest_task, "_step_table_description", _noop_table_desc)
@@ -297,6 +316,772 @@ async def test_main_happy_path(patched_resources, patched_pipeline):
 
     # Neo4j session.run 被调（Document upsert + entity bulk + link bulk）
     assert mock_resources.neo4j.session.called
+
+
+async def test_main_persists_ner_batch_status(patched_resources, patched_pipeline, monkeypatch):
+    """入库检查点应记录 NER 批次状态，区分成功与软失败。"""
+    mock_resources, mock_db, mock_result = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    file_record = _make_file(file_id, kb_id)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    async def fake_ner(chunks):
+        from app.tasks.ingest_task import NERBatchResult
+
+        return NERBatchResult([[] for _ in chunks], status="soft_failed")
+
+    monkeypatch.setattr(ingest_task, "_step_ner", fake_ner)
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    ner_metadata = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) != "doc_metadata":
+                continue
+            payload = value.value
+            if isinstance(payload, dict) and "_ingest_ner" in payload:
+                ner_metadata.append(payload["_ingest_ner"])
+
+    assert ner_metadata
+    assert ner_metadata[-1]["status"] == "soft_failed"
+
+
+@pytest.mark.asyncio
+async def test_main_persists_ner_snapshot_when_batch_succeeds(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """NER 全批次成功时应保存绑定双层索引输入的阶段产物。"""
+    mock_resources, mock_db, mock_result = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    async def fake_ner(chunks):
+        from app.tasks.ingest_task import NERBatchResult
+
+        return NERBatchResult(
+            [[{"name": "北京", "type": "LOCATION"}] for _ in chunks],
+            status="success",
+        )
+
+    monkeypatch.setattr(ingest_task, "_step_ner", fake_ner)
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    checkpoints = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) == "doc_metadata" and isinstance(value.value, dict):
+                checkpoints.append(read_ingest_checkpoint(value.value))
+    reference = checkpoints[-1]["artifacts"][INGEST_STAGE_NER]
+    payload = IngestArtifactStore(
+        source, run_id=checkpoints[-1]["run_id"]
+    ).read_json(reference)
+
+    assert payload["status"] == "success"
+    assert payload["chunk_entities"]
+    assert payload["chunk_entities"][0][0]["name"] == "北京"
+
+
+@pytest.mark.asyncio
+async def test_main_reuses_ner_snapshot_when_fine_chunks_match(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """重试时细粒度切片一致且 NER 成功快照存在，应跳过 NER 调用。"""
+    mock_resources, mock_db, mock_result = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+    blocks = [
+        StructuredBlock(
+            block_id="ner-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="ner-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    table_ref = store.write_json(
+        "table_description", {"fine_chunks": serialize_chunks(chunks), "td_chunks": []}
+    )
+    dual_ref = store.write_json(
+        "dual_layer",
+        {
+            "input_fine_chunks": serialize_chunks(chunks),
+            "fine_chunks": serialize_chunks(chunks),
+            "td_chunks": [],
+            "coarse_chunks": [],
+        },
+    )
+    ner_ref = store.write_json(
+        "ner",
+        {
+            "status": "success",
+            "dual_artifact": dual_ref,
+            "fine_chunks": serialize_chunks(chunks),
+            "chunk_entities": [[{"name": "北京", "type": "LOCATION"}]],
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_SPLIT, artifact=split_ref)
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_TABLE_DESCRIPTION, artifact=table_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_DUAL_LAYER, artifact=dual_ref)
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_NER, artifact=ner_ref)
+    file_record.doc_metadata = metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+    ner_mock = AsyncMock()
+    monkeypatch.setattr(ingest_task, "_step_ner", ner_mock)
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    ner_mock.assert_not_awaited()
+    assert result["entity_count"] == 1
+
+
+def test_restore_ner_snapshot_preserves_aliases(tmp_path):
+    """恢复 NER 阶段产物时不能丢弃实体别名。"""
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件", encoding="utf-8")
+    chunk = StructuredChunk(
+        chunk_id="ner-chunk",
+        index=0,
+        content="北京文本",
+        heading_path=[],
+        block_type="paragraph",
+        page_number=None,
+        position_index=0,
+        parent_chunk_id=None,
+        is_summary=False,
+    )
+    store = IngestArtifactStore(source, run_id="run-alias")
+    dual_ref = store.write_json(
+        "dual_layer",
+        {
+            "input_fine_chunks": serialize_chunks([chunk]),
+            "fine_chunks": serialize_chunks([chunk]),
+            "td_chunks": [],
+            "coarse_chunks": [],
+        },
+    )
+    ner_ref = store.write_json(
+        "ner",
+        {
+            "status": "success",
+            "dual_artifact": dual_ref,
+            "fine_chunks": serialize_chunks([chunk]),
+            "chunk_entities": [
+                [{"name": "北京", "type": "LOCATION", "aliases": ["北京市"]}]
+            ],
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_NER, run_id="run-alias", artifact=ner_ref
+    )
+
+    restored, reference = ingest_task._restore_ner_entities(
+        store,
+        read_ingest_checkpoint(metadata),
+        dual_artifact=dual_ref,
+        fine_chunks=[chunk],
+    )
+
+    assert reference == ner_ref
+    assert restored is not None
+    assert restored[0][0]["aliases"] == ["北京市"]
+
+
+async def test_main_persists_ingest_quality_report(patched_resources, patched_pipeline):
+    """入库完成时返回并持久化解析/切片质量报告。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    file_record = _make_file(file_id, kb_id)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    quality = result["ingest_quality"]
+    assert quality["source_block_count"] == 2
+    assert quality["fine_chunk_count"] == result["fine_chunk_count"]
+    assert quality["empty_chunk_count"] == 0
+
+    quality_updates = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        if any(getattr(key, "key", None) == "doc_metadata" for key in values):
+            quality_updates.append(values)
+
+    assert quality_updates
+    doc_metadata = next(
+        value.value
+        for key, value in quality_updates[-1].items()
+        if getattr(key, "key", None) == "doc_metadata"
+    )
+    assert doc_metadata["_ingest_quality"] == quality
+
+
+async def test_main_persists_ordered_ingest_stage_checkpoint(
+    patched_resources, patched_pipeline, tmp_path
+):
+    """成功入库应持久化从解析到完成的有序阶段检查点。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    file_record = _make_file(file_id, kb_id)
+    source = tmp_path / "sample.txt"
+    source.write_text("用于验证阶段产物写入", encoding="utf-8")
+    file_record.file_path = str(source)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    metadata_updates = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) == "doc_metadata" and isinstance(value.value, dict):
+                metadata_updates.append(value.value)
+
+    assert metadata_updates
+    checkpoint = read_ingest_checkpoint(metadata_updates[-1])
+    assert checkpoint["completed_stages"][-1] == INGEST_STAGE_COMPLETED
+    assert checkpoint["completed_stages"] == [
+        INGEST_STAGE_PARSED,
+        "split",
+        "table_description",
+        "dual_layer",
+        "doc_metadata",
+        INGEST_STAGE_EMBEDDED,
+        "milvus",
+        "ner",
+        "neo4j",
+        "bm25",
+        INGEST_STAGE_COMPLETED,
+    ]
+    assert set(checkpoint["artifacts"]) >= {
+        INGEST_STAGE_PARSED,
+        INGEST_STAGE_SPLIT,
+        INGEST_STAGE_EMBEDDED,
+    }
+    assert all(
+        (source.parent / reference["path"]).is_file()
+        for reference in checkpoint["artifacts"].values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_main_resumes_from_persisted_split_artifact(
+    patched_resources, patched_pipeline, tmp_path
+):
+    """失败重试时应从有效的切片产物恢复，不重复解析原文件。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+
+    blocks = [
+        StructuredBlock(
+            block_id="artifact-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="artifact-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_SPLIT, artifact=split_ref
+    )
+    file_record.doc_metadata = metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    patched_pipeline.assert_not_called()
+    assert result["fine_chunk_count"] == 1
+    assert result["status"] == FILE_STATUS_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_main_reuses_embedding_vectors_when_chunk_snapshot_matches(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """重试时仅在 chunk 快照一致的情况下复用已持久化向量。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+
+    blocks = [
+        StructuredBlock(
+            block_id="artifact-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="artifact-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    vectors = [[0.2] * 4096]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    embedded_ref = store.write_json(
+        "embedded",
+        {"chunks": serialize_chunks(chunks), "vectors": vectors},
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_SPLIT, artifact=split_ref)
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_EMBEDDED, artifact=embedded_ref
+    )
+    file_record.doc_metadata = metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+    embed_mock = AsyncMock()
+    monkeypatch.setattr(ingest_task, "_step_embed", embed_mock)
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    patched_pipeline.assert_not_called()
+    embed_mock.assert_not_awaited()
+    assert result["status"] == FILE_STATUS_COMPLETED
+    assert mock_resources.milvus.upsert.call_args.kwargs["data"][0]["vector"] == vectors[0]
+
+
+@pytest.mark.asyncio
+async def test_main_reuses_table_and_dual_snapshots_when_chunk_snapshot_matches(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """重试时切片序列一致应跳过表格描述和双层索引计算。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+    blocks = [
+        StructuredBlock(
+            block_id="artifact-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="artifact-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    table_ref = store.write_json(
+        "table_description",
+        {"fine_chunks": serialize_chunks(chunks), "td_chunks": []},
+    )
+    dual_ref = store.write_json(
+        "dual_layer",
+        {
+            "fine_chunks": serialize_chunks(chunks),
+            "td_chunks": [],
+            "coarse_chunks": [],
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_SPLIT, artifact=split_ref)
+    metadata = record_ingest_stage(
+        metadata, INGEST_STAGE_TABLE_DESCRIPTION, artifact=table_ref
+    )
+    metadata = record_ingest_stage(metadata, INGEST_STAGE_DUAL_LAYER, artifact=dual_ref)
+    file_record.doc_metadata = metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+    table_mock = AsyncMock()
+    dual_mock = AsyncMock()
+    monkeypatch.setattr(ingest_task, "_step_table_description", table_mock)
+    monkeypatch.setattr(ingest_task, "_step_dual_layer_index", dual_mock)
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    patched_pipeline.assert_not_called()
+    table_mock.assert_not_awaited()
+    dual_mock.assert_not_awaited()
+    assert result["table_description_count"] == 0
+    assert result["coarse_chunk_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_main_reuses_doc_metadata_snapshot_without_reextracting(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """重试时应复用绑定解析快照的文档元数据，并仍幂等写回 PG。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件不会被重新解析", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    file_record.status = FILE_STATUS_FAILED
+    kb = _make_kb(kb_id)
+
+    blocks = [
+        StructuredBlock(
+            block_id="artifact-block",
+            block_type="paragraph",
+            heading_path=[],
+            content="已持久化解析内容",
+            page_number=None,
+            position_index=0,
+        )
+    ]
+    chunks = [
+        StructuredChunk(
+            chunk_id="artifact-chunk",
+            index=0,
+            content="已持久化切片内容",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", serialize_blocks(blocks))
+    split_ref = store.write_json(
+        "split",
+        {
+            "blocks": serialize_blocks(blocks),
+            "fine_chunks": serialize_chunks(chunks),
+            "deduplicated_layout_noise_count": 0,
+        },
+    )
+    metadata = DocMetadata(
+        doc_type="报告",
+        doc_date="2026-08",
+        language="zh",
+        key_topics=["快照"],
+        summary_brief="已持久化摘要",
+    )
+    metadata_ref = store.write_json(
+        "doc_metadata",
+        {
+            "parsed_artifact": parsed_ref,
+            "metadata": {
+                **metadata.to_dict(),
+                "summary_brief": metadata.summary_brief,
+            },
+        },
+    )
+    checkpoint_metadata = record_ingest_stage(
+        {}, INGEST_STAGE_PARSED, run_id="run-1", artifact=parsed_ref
+    )
+    checkpoint_metadata = record_ingest_stage(
+        checkpoint_metadata, INGEST_STAGE_SPLIT, artifact=split_ref
+    )
+    checkpoint_metadata = record_ingest_stage(
+        checkpoint_metadata, INGEST_STAGE_DOC_METADATA, artifact=metadata_ref
+    )
+    file_record.doc_metadata = checkpoint_metadata
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+
+    async def fake_doc_metadata(
+        resources, *, file_record, blocks, doc_metadata=None, precomputed=None
+    ):
+        del resources, file_record, blocks, doc_metadata
+        assert precomputed == metadata
+        return precomputed
+
+    monkeypatch.setattr(ingest_task, "_step_doc_metadata", fake_doc_metadata)
+
+    result = await ingest_task._main(str(file_id), str(kb_id))
+
+    assert result["status"] == FILE_STATUS_COMPLETED
+
+
+def test_restore_doc_metadata_requires_matching_parsed_artifact(tmp_path):
+    """文档元数据快照不能脱离对应的解析产物复用。"""
+    source = tmp_path / "sample.txt"
+    source.write_text("内容", encoding="utf-8")
+    store = IngestArtifactStore(source, run_id="run-1")
+    parsed_ref = store.write_json("parsed", [{"content": "原始解析"}])
+    metadata_ref = store.write_json(
+        "doc_metadata",
+        {
+            "parsed_artifact": parsed_ref,
+            "metadata": {
+                "doc_type": "报告",
+                "doc_date": None,
+                "language": "zh",
+                "key_topics": ["测试"],
+                "summary_brief": "摘要",
+            },
+        },
+    )
+    checkpoint = record_ingest_stage(
+        {}, INGEST_STAGE_DOC_METADATA, run_id="run-1", artifact=metadata_ref
+    )
+
+    restored, reference = ingest_task._restore_doc_metadata(
+        store,
+        read_ingest_checkpoint(checkpoint),
+        parsed_artifact={**parsed_ref, "sha256": "不同解析产物"},
+    )
+
+    assert restored is None
+    assert reference is None
+
+
+@pytest.mark.asyncio
+async def test_main_persists_doc_metadata_snapshot(
+    patched_resources, patched_pipeline, tmp_path, monkeypatch
+):
+    """文档元数据提取成功时应保存绑定解析引用的阶段产物。"""
+    mock_resources, mock_db, mock_result = patched_resources
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件", encoding="utf-8")
+    file_record = _make_file(file_id, kb_id)
+    file_record.file_path = str(source)
+    kb = _make_kb(kb_id)
+    mock_result.scalar_one_or_none.side_effect = [file_record, kb]
+    metadata = DocMetadata(
+        doc_type="手册",
+        doc_date=None,
+        language="zh",
+        key_topics=["入库"],
+        summary_brief="入库摘要",
+    )
+
+    async def fake_doc_metadata(resources, *, file_record, blocks, doc_metadata=None):
+        del resources, file_record, blocks, doc_metadata
+        return metadata
+
+    monkeypatch.setattr(ingest_task, "_step_doc_metadata", fake_doc_metadata)
+
+    await ingest_task._main(str(file_id), str(kb_id))
+
+    metadata_updates = []
+    for call in mock_db.execute.await_args_list:
+        values = getattr(call.args[0], "_values", {})
+        for key, value in values.items():
+            if getattr(key, "key", None) == "doc_metadata" and isinstance(value.value, dict):
+                metadata_updates.append(value.value)
+    checkpoint = read_ingest_checkpoint(metadata_updates[-1])
+    reference = checkpoint["artifacts"][INGEST_STAGE_DOC_METADATA]
+    payload = IngestArtifactStore(
+        source, run_id=checkpoint["run_id"]
+    ).read_json(reference)
+
+    assert payload["metadata"]["doc_type"] == "手册"
+    assert payload["metadata"]["summary_brief"] == "入库摘要"
+
+
+async def test_record_milvus_commit_updates_file_and_kb_count_in_one_transaction(
+    patched_resources,
+):
+    """Milvus 成功后文件计数与 KB 计数必须在同一 PG 事务中更新。"""
+    mock_resources, mock_db, _ = patched_resources
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    metadata = {"_ingest_checkpoint": {"version": "p1-v1"}}
+
+    await ingest_task._record_milvus_commit(
+        mock_resources,
+        file_id,
+        kb_id,
+        old_chunk_count=3,
+        new_chunk_count=5,
+        doc_metadata=metadata,
+    )
+
+    assert mock_db.execute.await_count == 2
+    file_values = getattr(mock_db.execute.await_args_list[0].args[0], "_values", {})
+    assert next(value.value for key, value in file_values.items() if getattr(key, "key", None) == "chunk_count") == 5
+    mock_db.commit.assert_awaited_once()
+
+
+async def test_mark_failed_safe_resets_external_checkpoint_after_cleanup(monkeypatch):
+    """失败补偿清理外存后不得让重试误跳过已被删除的外存阶段。"""
+    from contextlib import asynccontextmanager
+
+    file_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    row = MagicMock()
+    row.doc_metadata = {
+        "_ingest_checkpoint": {
+            "version": "p1-v1",
+            "run_id": "run-1",
+            "completed_stages": ["parsed", "embedded", "milvus", "completed"],
+            "last_completed_stage": "completed",
+        }
+    }
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = row
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock(return_value=mock_result)
+    mock_db.commit = AsyncMock()
+    resources = MagicMock()
+
+    @asynccontextmanager
+    async def _db_factory():
+        yield mock_db
+
+    resources.db = _db_factory
+
+    @asynccontextmanager
+    async def _fake_task_resources():
+        yield resources
+
+    monkeypatch.setattr(ingest_task, "task_resources", _fake_task_resources)
+    monkeypatch.setattr(ingest_task, "_cleanup_milvus_chunks_for_file", AsyncMock())
+    monkeypatch.setattr(ingest_task, "_cleanup_neo4j_document_for_file", AsyncMock())
+
+    await ingest_task._mark_failed_safe(
+        str(file_id), kb_id=str(kb_id), error_message="TimeoutError: down"
+    )
+
+    values = getattr(mock_db.execute.await_args_list[-1].args[0], "_values", {})
+    doc_metadata = next(
+        value.value for key, value in values.items() if getattr(key, "key", None) == "doc_metadata"
+    )
+    checkpoint = read_ingest_checkpoint(doc_metadata)
+    assert checkpoint["completed_stages"] == ["parsed", "embedded"]
+    assert checkpoint["last_completed_stage"] == INGEST_STAGE_EMBEDDED
 
 
 async def test_main_load_file_record_not_found(patched_resources):
@@ -506,6 +1291,83 @@ async def test_step_neo4j_write_cleans_existing_document_before_rewrite(monkeypa
 
     cleanup.assert_awaited_once()
     assert resources.neo4j.session.called
+
+
+@pytest.mark.asyncio
+async def test_step_neo4j_write_normalizes_entities_and_preserves_aliases(monkeypatch):
+    """Neo4j 写入应合并规范实体，并把显式别名参数化保存。"""
+    from types import SimpleNamespace
+
+    cleanup = AsyncMock()
+    monkeypatch.setattr("app.kg.cleanup.remove_document_from_graph", cleanup)
+    monkeypatch.setattr(
+        ingest_task,
+        "get_settings",
+        lambda: SimpleNamespace(
+            neo4j_database="neo4j",
+            kg_entity_aliases={"北京市": "北京"},
+        ),
+    )
+
+    class _Session:
+        def __init__(self):
+            self.calls = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def run(self, cypher, **params):
+            self.calls.append((cypher, params))
+
+    session = _Session()
+    resources = MagicMock()
+    resources.neo4j.session = MagicMock(return_value=session)
+    kb = _make_kb(uuid.uuid4())
+    file_record = _make_file(uuid.uuid4(), kb.id)
+    chunks = [
+        StructuredChunk(
+            chunk_id="chunk-1",
+            index=0,
+            content="北京文本",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+
+    await ingest_task._step_neo4j_write(
+        resources,
+        kb=kb,
+        file_record=file_record,
+        chunks=chunks,
+        chunk_entities=[
+            [
+                {"name": "北京市", "type": "LOCATION"},
+                {"name": "北京", "type": "LOCATION"},
+            ]
+        ],
+    )
+
+    entity_cypher, entity_params = session.calls[1]
+    assert "e.aliases" in entity_cypher
+    assert entity_params["rows"] == [
+        {
+            "name": "北京",
+            "type": "LOCATION",
+            "document_id": str(file_record.id),
+            "kb_id": str(kb.id),
+            "aliases": ["北京市"],
+        }
+    ]
+    link_cypher, link_params = session.calls[2]
+    assert "MATCH (e:Entity {name: row.name, type: row.type})" in link_cypher
+    assert link_params["rows"][0]["name"] == "北京"
 
 
 # ──────────────── Celery task 入口 ────────────────

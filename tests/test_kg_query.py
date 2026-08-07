@@ -12,7 +12,6 @@ import pytest
 from app.kg.query import _clamp_hops, build_cypher, format_paths
 from app.kg.tool import query_knowledge_graph
 
-
 # ──────────────────── _clamp_hops ────────────────────
 
 
@@ -35,14 +34,14 @@ class TestClampHops:
 
 
 class TestBuildCypher:
-    def test_no_filters_has_no_where(self):
-        """无任何过滤时，不出现 WHERE 子句。"""
+    def test_no_filters_still_matches_explicit_aliases(self):
+        """无类型过滤时也应允许按 canonical 名称或显式 alias 命中。"""
         cypher = build_cypher(entity_type=None, relation_types=None, max_hops=2)
-        assert "WHERE" not in cypher
+        assert "WHERE (start.name = $name OR $name IN coalesce(start.aliases, []))" in cypher
         # max_hops 已被拼到变长路径里
         assert "[r*1..2]" in cypher
         # 必须按起点 name 参数化
-        assert "(start:Entity {name: $name})" in cypher
+        assert "(start:Entity)-[r*1..2]" in cypher
 
     def test_with_entity_type_adds_where_clause(self):
         cypher = build_cypher(
@@ -85,6 +84,11 @@ class TestBuildCypher:
         )
         assert "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)" in cypher
         assert "start.kb_id IN $kb_ids" not in cypher
+
+    def test_alias_lookup_is_parameterized(self):
+        cypher = build_cypher(None, None, max_hops=1)
+
+        assert "$name IN coalesce(start.aliases, [])" in cypher
 
 
 # ──────────────────── format_paths ────────────────────
@@ -159,6 +163,22 @@ def test_tool_name_and_args_schema_for_llm():
     assert "entity_type" in props
     assert "relation_types" in props
     assert "max_hops" in props
+
+
+def test_tool_schema_rejects_invalid_filters_and_extra_fields():
+    """图谱工具 schema 应限制枚举、跳数和额外字段。"""
+    from pydantic import ValidationError
+
+    schema = query_knowledge_graph.args_schema
+
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "entity_type": "UNKNOWN"})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "max_hops": 0})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "relation_types": []})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "kb_ids": ["越权"]})
 
 
 def test_tool_registered_in_tool_map():

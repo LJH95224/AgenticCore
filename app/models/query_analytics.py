@@ -124,6 +124,7 @@ class QueryAnalytics(Base):
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
+        index=True,
         comment="记录创建时间",
     )
 

@@ -493,3 +493,19 @@ def test_safe_remove_disk_keeps_non_empty_parent(tmp_path):
     assert not target.exists()
     assert parent.exists()
     assert sibling.exists()
+
+
+def test_safe_remove_disk_removes_file_ingest_artifacts(tmp_path):
+    """删除源文件时也应清理该文件的阶段中间产物。"""
+    parent = tmp_path / "fileid"
+    parent.mkdir()
+    target = parent / "x.pdf"
+    target.write_bytes(b"x")
+    artifact = parent / ".ingest" / "run-1" / "parsed.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("{}", encoding="utf-8")
+
+    kb_file_service._safe_remove_disk(str(target))
+
+    assert not target.exists()
+    assert not (parent / ".ingest").exists()

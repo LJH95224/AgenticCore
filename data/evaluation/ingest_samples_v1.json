@@ -1,0 +1,78 @@
+{
+  "manifest_version": "ingest_samples_v1",
+  "purpose": "P1-02 入库解析、OCR 和大文档分阶段处理样本清单",
+  "fixture_policy": {
+    "paths_are_repository_relative": true,
+    "new_large_binaries_are_not_committed": true,
+    "missing_external_fixtures_are_allowed": true,
+    "sha256_is_required_for_available_files": true
+  },
+  "samples": [
+    {
+      "id": "docx_product_summary",
+      "kind": "docx",
+      "path": "data/metaorological/AI 即时综合感知气象大数据预警平台——产品定位与后期发展方向总结.docx",
+      "available": true,
+      "sha256": "97D18FE9D8F1049E0573F50E35C36941F16FB888385639C65A88A7BBA2E212DD",
+      "ocr_mode": "disabled",
+      "large_document": false,
+      "checks": [
+        "parse_order",
+        "locatable_chunks",
+        "empty_chunks",
+        "duplicate_chunks"
+      ]
+    },
+    {
+      "id": "pdf_volcanic_ash",
+      "kind": "pdf",
+      "path": "data/metaorological/气象卫星在火山灰云监测与扩散预测中的应用进展.pdf",
+      "available": true,
+      "sha256": "A8CA796EDB71ECDA6AFA2AB66039573674EC2F76FA2709F4A70ECFF0E107C2BE",
+      "ocr_mode": "fallback_when_textless_page",
+      "large_document": false,
+      "checks": [
+        "parse_order",
+        "page_locatable_chunks",
+        "ocr_low_quality_rate",
+        "recall_at_10"
+      ]
+    },
+    {
+      "id": "pdf_fengyun_large_candidate",
+      "kind": "large_document",
+      "path": "data/metaorological/风云气象卫星遥感业务应用现状及展望.pdf",
+      "available": true,
+      "sha256": "B32804DB41E264B5DF72EA8806A4F172E50DF3A0BC243EE8529BA11565BE531D",
+      "ocr_mode": "fallback_when_textless_page",
+      "large_document": true,
+      "staged_ingest": true,
+      "retryable": true,
+      "checks": [
+        "parse_order",
+        "locatable_chunks",
+        "batch_progress",
+        "retry_after_batch_failure",
+        "recall_at_10"
+      ],
+      "notes": "仅引用仓库已有资产；运行前统计页数、chunk 数和单批耗时，不把文件复制到新的测试目录。"
+    },
+    {
+      "id": "ocr_scan_external_fixture",
+      "kind": "ocr_pdf",
+      "path": "data/evaluation/fixtures/ocr_scan.pdf",
+      "available": false,
+      "sha256": null,
+      "ocr_mode": "required",
+      "large_document": false,
+      "external_fixture": true,
+      "checks": [
+        "ocr_text_extraction",
+        "ocr_confidence",
+        "ocr_low_quality_rate",
+        "page_locatable_chunks"
+      ],
+      "notes": "待补充脱敏扫描件；不在本提交中新增二进制资产。"
+    }
+  ]
+}

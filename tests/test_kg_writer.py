@@ -36,6 +36,7 @@ def test_upsert_entity_uses_composite_key():
     assert "ON CREATE SET" in cypher
     assert "ON MATCH SET" in cypher
     assert "$document_id IN" in cypher  # 去重判定
+    assert "coalesce($aliases, [])" in cypher
 
 
 def test_link_entity_creates_mentioned_in_with_chunk_id():

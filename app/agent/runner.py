@@ -13,6 +13,7 @@
     4. 把 LangGraph 的流事件翻译为 AgentEvent 序列
 """
 
+import asyncio
 import json
 import logging
 import uuid
@@ -99,6 +100,12 @@ _SYSTEM_PROMPT = """你是一个具备主动检索能力的智能助手。你有
 
 ## 工具使用准则
 
+**参数纪律**：
+- 只传工具完成当前任务所必需的参数；不确定的可选参数直接省略，不要传 `null`、空字符串或空列表占位。
+- `search_knowledge_base` 的 `query` 必须是精炼的非空问题，`top_k` 只能是 1 到 50 的整数；只有明确的文档类型、文档 ID 或实体标签才传对应过滤参数。
+- `query_knowledge_graph` 的 `entity_name` 必须是单个非空实体；`entity_type` 只能使用 PERSON、LOCATION、ORG、TIME、OTHER；`max_hops` 只能是 1 到 5 的整数。
+- 工具返回参数校验失败时，只修正错误字段后重试一次，不要原样重复调用。
+
 **单工具场景**：
 - 纯事实/语义查询 → 直接调 search_knowledge_base
 - 纯关系/多跳推理 → 直接调 query_knowledge_graph
@@ -112,6 +119,12 @@ _SYSTEM_PROMPT = """你是一个具备主动检索能力的智能助手。你有
 - 不要无限重试同一查询，会触发熔断
 - 拿到足够信息后，立即综合输出最终答案，不要继续调工具
 """
+
+_AGENT_TIMEOUT_MARKER = "__agent_total_timeout__"
+_AGENT_TIMEOUT_REPLY = (
+    "本次 Agent 处理已超时并达到时间上限。以下内容可能不完整，请以已给出的证据为准，"
+    "必要时缩小问题范围后重试。"
+)
 
 
 def _dict_to_message(d: dict) -> BaseMessage | None:
@@ -177,6 +190,20 @@ def _build_initial_messages(
     return msgs
 
 
+async def _astream_graph_events(graph, initial_state: dict, timeout_s: float):
+    """在整个 LangGraph 流程外包一层硬超时，并用标记交给 runner 收尾。"""
+    try:
+        async with asyncio.timeout(timeout_s):
+            async for event in graph.astream(
+                initial_state,
+                stream_mode=["messages", "custom"],
+            ):
+                yield event
+    except TimeoutError:
+        logger.warning("Agent 总超时触发 timeout_s=%.1f", timeout_s)
+        yield (_AGENT_TIMEOUT_MARKER, None)
+
+
 # ────────────── 主入口 ──────────────
 
 
@@ -198,13 +225,21 @@ async def run_stream(
     initial_state = {
         "messages": _build_initial_messages(user_input, history),
         "remaining_iterations": settings.agent_max_iterations,
+        "remaining_tool_calls": getattr(
+            settings,
+            "agent_max_tool_calls",
+            settings.agent_max_iterations * 2,
+        ),
     }
+    agent_total_timeout_s = getattr(settings, "agent_total_timeout_s", 15.0)
 
     logger.info(
-        "Agent 启动: session=%s history=%d max_iter=%d",
+        "Agent 启动: session=%s history=%d max_iter=%d max_tools=%d timeout=%.1fs",
         session_id,
         len(history or []),
         settings.agent_max_iterations,
+        initial_state["remaining_tool_calls"],
+        agent_total_timeout_s,
     )
 
     # 累积输出文本，作为最终回复落库
@@ -219,10 +254,13 @@ async def run_stream(
     # 对于一次性返回的完整 AIMessage（无 tool_call_chunks），用 id 去重
     started_tool_call_ids: set[str] = set()
 
-    async for mode, payload in graph.astream(
-        initial_state,
-        stream_mode=["messages", "custom"],
+    async for mode, payload in _astream_graph_events(
+        graph, initial_state, agent_total_timeout_s
     ):
+        if mode == _AGENT_TIMEOUT_MARKER:
+            final_text_parts.append(_AGENT_TIMEOUT_REPLY)
+            yield AgentTextChunk(content=_AGENT_TIMEOUT_REPLY)
+            continue
         if mode == "messages":
             # payload = (chunk: AIMessage | AIMessageChunk, metadata: dict)
             # 注意：AIMessageChunk 是 AIMessage 的子类。某些场景下 LangGraph

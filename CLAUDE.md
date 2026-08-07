@@ -81,7 +81,7 @@ data/                      # 示例 / 评估数据
 
 ### 4.2 数据库迁移
 - **生产 / 正式部署**：走 `alembic upgrade head`（详见 [alembic/](alembic/)）
-- **启动期兜底**：[app/main.py](app/main.py) 的 `_create_all_with_retry` + `_ensure_v2_compat_columns` 提供开发态 / 旧库自动补列；**新增 PG 列必须同步登记到 `_V2_COMPAT_COLUMNS`**（见 [tests/test_v2_t0.py](tests/test_v2_t0.py) 验收）
+- **启动期兜底**：[app/main.py](app/main.py) 的 `_create_all_with_retry` + `_ensure_v2_compat_columns` 只用于开发/测试；生产或预发布必须设置 `DATABASE_BOOTSTRAP_MODE=alembic_only`，跳过启动期 `create_all` / 兼容补列，并由部署流程预先执行 `alembic upgrade head`。开发态新增 PG 列仍需同步登记到 `_V2_COMPAT_COLUMNS`（见 [tests/test_v2_t0.py](tests/test_v2_t0.py) 验收）
 - 写新 schema 变更：`alembic revision --autogenerate -m "<desc>"`
 - PostgreSQL 开发、FastAPI、Celery、Alembic 统一使用 `agenticcore`；生产 schema 为 `public`，测试使用同库的 `agenticcore_test`。连接必须同时设置 `search_path` 与 SQLAlchemy `schema_translate_map`，否则 `Base.metadata.drop_all/create_all` 可能误操作 `public`。
 
@@ -99,7 +99,7 @@ data/                      # 示例 / 评估数据
 - **SSE 流式响应不二次包装**，详见 [app/api/exceptions.py](app/api/exceptions.py)
 
 ### 4.6 资源生命周期
-- `lifespan` 启动顺序：**PG `create_all` → Milvus → Neo4j**
+- `lifespan` 启动顺序：开发/测试为 **PG `create_all` → Milvus → Neo4j**；生产/预发布先由 Alembic 完成迁移，再启动 **Milvus → Neo4j**
 - 关闭顺序**反向**：Neo4j → Milvus → PG
 - Milvus / Neo4j 初始化失败按 **fail-fast** 直接挂应用
 

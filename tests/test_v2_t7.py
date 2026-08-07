@@ -729,7 +729,8 @@ class TestMainEndToEnd:
             )
             return fine_chunks, [coarse]
 
-        async def fake_doc_meta(resources, *, file_record, blocks):
+        async def fake_doc_meta(resources, *, file_record, blocks, doc_metadata=None):
+            del doc_metadata
             return None
 
         monkeypatch.setattr(ingest_task, "_step_table_description", fake_table_desc)

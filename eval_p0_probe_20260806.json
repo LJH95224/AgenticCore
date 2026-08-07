@@ -1,0 +1,265 @@
+{
+  "manifest": {
+    "experiment_id": "p0-01-20260806T101814Z",
+    "created_at": "2026-08-06T10:18:14.657711+00:00",
+    "dataset": {
+      "path": "data/evaluation/p0_baseline_v1.json",
+      "dataset_id": "agenticcore-p0-baseline",
+      "version": "1.0.0",
+      "source_sha256": "b218f95925b4e02ee66e6ea372e361a96b7343d716db47ea265c34b9b4221a58",
+      "resolved_fingerprint": "7a4c0b559f980ac042995e6fd7745d7fa6f86a45cf03584af7b52b1646f2445e",
+      "case_count": 150,
+      "semantic_group_count": 65
+    },
+    "git": {
+      "commit": "db2971e743c79dd414c2f587fa10a631f3b2b7c4",
+      "dirty": false,
+      "dirty_diff_sha256": null
+    },
+    "models": {
+      "litellm_model": "deepseek/deepseek-v4-flash",
+      "eval_llm_model": "deepseek/deepseek-v4-flash",
+      "embedding_model": "openai/Qwen/Qwen3-Embedding-8B",
+      "reranker_model": "Qwen/Qwen3-Reranker-8B",
+      "prompt_version": null
+    },
+    "cost_policy": "未知成本保持 null，不以 0 代替",
+    "selection": {
+      "offset": 0,
+      "limit": 1,
+      "case_count": 1,
+      "item_ids": [
+        "fact-001"
+      ]
+    },
+    "kb_id": "f47d4f01-dc8d-4c19-ae51-b986a93bc6a9",
+    "base_url": "http://127.0.0.1:8000"
+  },
+  "experiments": [
+    {
+      "mode": "vector",
+      "label": "向量",
+      "status": "completed",
+      "task_id": "07650930-d270-4d7b-8fa1-580b369903b3",
+      "retrieval_options": {
+        "bm25_enable": false,
+        "reranker_enable": false,
+        "enable_graph_rag": false,
+        "query_rewrite": "none"
+      },
+      "elapsed_ms": 22634.0,
+      "cases": [
+        {
+          "item_id": "fact-001",
+          "semantic_group": "fact-01",
+          "category": "fact",
+          "status": "failed",
+          "error": "hybrid_search: InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.",
+          "retrieval_recall_at_5": 0.0,
+          "retrieval_recall_at_10": 0.0,
+          "precision_at_5": 0.0,
+          "mrr": 0.0,
+          "ndcg_at_10": 0.0,
+          "citation_correctness": 0.0,
+          "graph_requirement_met": null,
+          "tool_selection_accuracy": null,
+          "tool_argument_accuracy": null,
+          "authorization_correctness": null,
+          "task_success": 0.0,
+          "latency_ms": null,
+          "input_tokens": null,
+          "output_tokens": null,
+          "estimated_cost": null,
+          "raw": {
+            "answer": "（生成失败：检索失败）",
+            "contexts": [],
+            "source_citations": []
+          }
+        }
+      ],
+      "aggregate": {
+        "raw_case_count": 1,
+        "effective_semantic_group_count": 1,
+        "status_counts": {
+          "completed": 0,
+          "failed": 1,
+          "skipped": 0
+        },
+        "error_rate": 1.0,
+        "retrieval_recall_at_5": null,
+        "retrieval_recall_at_10": null,
+        "precision_at_5": null,
+        "mrr": null,
+        "ndcg_at_10": null,
+        "citation_correctness": null,
+        "graph_requirement_met": null,
+        "tool_selection_accuracy": null,
+        "tool_argument_accuracy": null,
+        "authorization_correctness": null,
+        "task_success": null,
+        "latency_p50_ms": null,
+        "latency_p95_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "estimated_cost": null,
+        "input_token_coverage": 0.0,
+        "output_token_coverage": 0.0,
+        "token_coverage": 0.0,
+        "cost_coverage": 0.0
+      },
+      "raw_response": {
+        "eval_task_id": "07650930-d270-4d7b-8fa1-580b369903b3",
+        "kb_id": "f47d4f01-dc8d-4c19-ae51-b986a93bc6a9",
+        "name": "p0-01-vector",
+        "status": "completed",
+        "progress": 100,
+        "question_count": 1,
+        "summary": {
+          "faithfulness": null,
+          "answer_relevancy": null,
+          "context_precision": 0.0,
+          "context_recall": null,
+          "overall_score": 0.0
+        },
+        "details": [
+          {
+            "question": "请说明全球数值模式的水平分辨率和启动频率。",
+            "ground_truth": "全球模式水平分辨率约为 9~13 公里，每 6 小时启动一次。",
+            "answer": "（生成失败：检索失败）",
+            "contexts": [],
+            "source_citations": [],
+            "faithfulness": null,
+            "answer_relevancy": null,
+            "context_precision": 0.0,
+            "context_recall": null,
+            "error": "hybrid_search: InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error."
+          }
+        ],
+        "raw": {
+          "details": [
+            {
+              "error": "hybrid_search: InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.",
+              "answer": "（生成失败：检索失败）",
+              "contexts": [],
+              "question": "请说明全球数值模式的水平分辨率和启动频率。",
+              "faithfulness": null,
+              "ground_truth": "全球模式水平分辨率约为 9~13 公里，每 6 小时启动一次。",
+              "context_recall": null,
+              "answer_relevancy": null,
+              "source_citations": [],
+              "context_precision": 0.0
+            }
+          ],
+          "samples": [
+            {
+              "error": "hybrid_search: InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.",
+              "answer": "（生成失败：检索失败）",
+              "contexts": [],
+              "question": "请说明全球数值模式的水平分辨率和启动频率。",
+              "ground_truth": "全球模式水平分辨率约为 9~13 公里，每 6 小时启动一次。",
+              "source_citations": []
+            }
+          ],
+          "summary": {
+            "faithfulness": null,
+            "overall_score": 0.0,
+            "context_recall": null,
+            "answer_relevancy": null,
+            "context_precision": 0.0
+          },
+          "metric_backend": "ragas-0.2"
+        },
+        "retrieval_options": {
+          "bm25_enable": false,
+          "query_rewrite": "none",
+          "reranker_enable": false,
+          "enable_graph_rag": false
+        },
+        "error_message": null,
+        "created_at": "2026-08-06T10:18:14.835804Z",
+        "completed_at": "2026-08-06T10:18:35.944446Z"
+      }
+    },
+    {
+      "mode": "agent",
+      "label": "真实 Agent SSE",
+      "status": "completed",
+      "retrieval_options": null,
+      "cases": [
+        {
+          "item_id": "fact-001",
+          "semantic_group": "fact-01",
+          "category": "fact",
+          "status": "failed",
+          "error": "Agent 执行失败，请稍后重试",
+          "retrieval_recall_at_5": null,
+          "retrieval_recall_at_10": null,
+          "precision_at_5": null,
+          "mrr": null,
+          "ndcg_at_10": null,
+          "citation_correctness": null,
+          "graph_requirement_met": null,
+          "tool_selection_accuracy": null,
+          "tool_argument_accuracy": null,
+          "authorization_correctness": null,
+          "task_success": 0.0,
+          "latency_ms": 8416.522599996824,
+          "input_tokens": null,
+          "output_tokens": null,
+          "estimated_cost": null,
+          "raw": {
+            "answer": "",
+            "tools": []
+          }
+        }
+      ],
+      "aggregate": {
+        "raw_case_count": 1,
+        "effective_semantic_group_count": 1,
+        "status_counts": {
+          "completed": 0,
+          "failed": 1,
+          "skipped": 0
+        },
+        "error_rate": 1.0,
+        "retrieval_recall_at_5": null,
+        "retrieval_recall_at_10": null,
+        "precision_at_5": null,
+        "mrr": null,
+        "ndcg_at_10": null,
+        "citation_correctness": null,
+        "graph_requirement_met": null,
+        "tool_selection_accuracy": null,
+        "tool_argument_accuracy": null,
+        "authorization_correctness": null,
+        "task_success": null,
+        "latency_p50_ms": null,
+        "latency_p95_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "estimated_cost": null,
+        "input_token_coverage": 0.0,
+        "output_token_coverage": 0.0,
+        "token_coverage": 0.0,
+        "cost_coverage": 0.0
+      },
+      "raw_cases": [
+        {
+          "item_id": "fact-001",
+          "status": "failed",
+          "events": [
+            {
+              "event": "message",
+              "type": "error",
+              "code": 50000,
+              "message": "Agent 执行失败，请稍后重试"
+            }
+          ],
+          "answer": "",
+          "tools": [],
+          "error": "Agent 执行失败，请稍后重试"
+        }
+      ]
+    }
+  ]
+}
