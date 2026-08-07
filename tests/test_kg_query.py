@@ -35,14 +35,14 @@ class TestClampHops:
 
 
 class TestBuildCypher:
-    def test_no_filters_has_no_where(self):
-        """无任何过滤时，不出现 WHERE 子句。"""
+    def test_no_filters_still_matches_explicit_aliases(self):
+        """无类型过滤时也应允许按 canonical 名称或显式 alias 命中。"""
         cypher = build_cypher(entity_type=None, relation_types=None, max_hops=2)
-        assert "WHERE" not in cypher
+        assert "WHERE (start.name = $name OR $name IN coalesce(start.aliases, []))" in cypher
         # max_hops 已被拼到变长路径里
         assert "[r*1..2]" in cypher
         # 必须按起点 name 参数化
-        assert "(start:Entity {name: $name})" in cypher
+        assert "(start:Entity)-[r*1..2]" in cypher
 
     def test_with_entity_type_adds_where_clause(self):
         cypher = build_cypher(
@@ -85,6 +85,11 @@ class TestBuildCypher:
         )
         assert "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)" in cypher
         assert "start.kb_id IN $kb_ids" not in cypher
+
+    def test_alias_lookup_is_parameterized(self):
+        cypher = build_cypher(None, None, max_hops=1)
+
+        assert "$name IN coalesce(start.aliases, [])" in cypher
 
 
 # ──────────────────── format_paths ────────────────────

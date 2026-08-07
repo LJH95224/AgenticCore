@@ -481,6 +481,58 @@ async def test_main_reuses_ner_snapshot_when_fine_chunks_match(
     assert result["entity_count"] == 1
 
 
+def test_restore_ner_snapshot_preserves_aliases(tmp_path):
+    """恢复 NER 阶段产物时不能丢弃实体别名。"""
+    source = tmp_path / "sample.txt"
+    source.write_text("原始文件", encoding="utf-8")
+    chunk = StructuredChunk(
+        chunk_id="ner-chunk",
+        index=0,
+        content="北京文本",
+        heading_path=[],
+        block_type="paragraph",
+        page_number=None,
+        position_index=0,
+        parent_chunk_id=None,
+        is_summary=False,
+    )
+    store = IngestArtifactStore(source, run_id="run-alias")
+    dual_ref = store.write_json(
+        "dual_layer",
+        {
+            "input_fine_chunks": serialize_chunks([chunk]),
+            "fine_chunks": serialize_chunks([chunk]),
+            "td_chunks": [],
+            "coarse_chunks": [],
+        },
+    )
+    ner_ref = store.write_json(
+        "ner",
+        {
+            "status": "success",
+            "dual_artifact": dual_ref,
+            "fine_chunks": serialize_chunks([chunk]),
+            "chunk_entities": [
+                [{"name": "北京", "type": "LOCATION", "aliases": ["北京市"]}]
+            ],
+        },
+    )
+    metadata = record_ingest_stage(
+        {}, INGEST_STAGE_NER, run_id="run-alias", artifact=ner_ref
+    )
+
+    restored, reference = ingest_task._restore_ner_entities(
+        store,
+        read_ingest_checkpoint(metadata),
+        dual_artifact=dual_ref,
+        fine_chunks=[chunk],
+    )
+
+    assert reference == ner_ref
+    assert restored is not None
+    assert restored[0][0]["aliases"] == ["北京市"]
+
+
 async def test_main_persists_ingest_quality_report(patched_resources, patched_pipeline):
     """入库完成时返回并持久化解析/切片质量报告。"""
     mock_resources, mock_db, mock_result = patched_resources
@@ -1239,6 +1291,83 @@ async def test_step_neo4j_write_cleans_existing_document_before_rewrite(monkeypa
 
     cleanup.assert_awaited_once()
     assert resources.neo4j.session.called
+
+
+@pytest.mark.asyncio
+async def test_step_neo4j_write_normalizes_entities_and_preserves_aliases(monkeypatch):
+    """Neo4j 写入应合并规范实体，并把显式别名参数化保存。"""
+    from types import SimpleNamespace
+
+    cleanup = AsyncMock()
+    monkeypatch.setattr("app.kg.cleanup.remove_document_from_graph", cleanup)
+    monkeypatch.setattr(
+        ingest_task,
+        "get_settings",
+        lambda: SimpleNamespace(
+            neo4j_database="neo4j",
+            kg_entity_aliases={"北京市": "北京"},
+        ),
+    )
+
+    class _Session:
+        def __init__(self):
+            self.calls = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def run(self, cypher, **params):
+            self.calls.append((cypher, params))
+
+    session = _Session()
+    resources = MagicMock()
+    resources.neo4j.session = MagicMock(return_value=session)
+    kb = _make_kb(uuid.uuid4())
+    file_record = _make_file(uuid.uuid4(), kb.id)
+    chunks = [
+        StructuredChunk(
+            chunk_id="chunk-1",
+            index=0,
+            content="北京文本",
+            heading_path=[],
+            block_type="paragraph",
+            page_number=None,
+            position_index=0,
+            parent_chunk_id=None,
+            is_summary=False,
+        )
+    ]
+
+    await ingest_task._step_neo4j_write(
+        resources,
+        kb=kb,
+        file_record=file_record,
+        chunks=chunks,
+        chunk_entities=[
+            [
+                {"name": "北京市", "type": "LOCATION"},
+                {"name": "北京", "type": "LOCATION"},
+            ]
+        ],
+    )
+
+    entity_cypher, entity_params = session.calls[1]
+    assert "e.aliases" in entity_cypher
+    assert entity_params["rows"] == [
+        {
+            "name": "北京",
+            "type": "LOCATION",
+            "document_id": str(file_record.id),
+            "kb_id": str(kb.id),
+            "aliases": ["北京市"],
+        }
+    ]
+    link_cypher, link_params = session.calls[2]
+    assert "MATCH (e:Entity {name: row.name, type: row.type})" in link_cypher
+    assert link_params["rows"][0]["name"] == "北京"
 
 
 # ──────────────── Celery task 入口 ────────────────

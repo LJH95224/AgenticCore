@@ -78,6 +78,7 @@ from app.ingest.structured_splitter import (
     split_structured_blocks,
 )
 from app.ingest.table_description import TableDescription, generate_table_descriptions
+from app.kg.entity_normalization import normalize_entities
 from app.kg.writer import (
     bulk_link_entities_to_chunk,
     bulk_upsert_entities,
@@ -372,15 +373,15 @@ def _restore_ner_entities(
         if serialize_chunks(restored_chunks) != serialize_chunks(fine_chunks):
             raise IngestArtifactError("NER 阶段输入切片快照不一致")
 
-        raw_entities = payload.get("chunk_entities")
-        if not isinstance(raw_entities, list) or len(raw_entities) != len(fine_chunks):
+        raw_chunk_entities = payload.get("chunk_entities")
+        if not isinstance(raw_chunk_entities, list) or len(raw_chunk_entities) != len(fine_chunks):
             raise IngestArtifactError("NER 阶段实体数量与切片数量不一致")
         chunk_entities: list[list[dict]] = []
-        for raw_chunk_entities in raw_entities:
-            if not isinstance(raw_chunk_entities, list):
+        for chunk_entity_list in raw_chunk_entities:
+            if not isinstance(chunk_entity_list, list):
                 raise IngestArtifactError("NER 阶段实体列表格式无效")
-            entities: list[dict] = []
-            for entity in raw_chunk_entities:
+            normalized_input: list[dict] = []
+            for entity in chunk_entity_list:
                 if not isinstance(entity, dict):
                     raise IngestArtifactError("NER 阶段实体格式无效")
                 name = entity.get("name")
@@ -389,8 +390,18 @@ def _restore_ner_entities(
                     raise IngestArtifactError("NER 阶段实体名称无效")
                 if not isinstance(entity_type, str) or not entity_type.strip():
                     raise IngestArtifactError("NER 阶段实体类型无效")
-                entities.append({"name": name, "type": entity_type})
-            chunk_entities.append(entities)
+                aliases = entity.get("aliases", [])
+                if aliases is None:
+                    aliases = []
+                if not isinstance(aliases, list) or any(
+                    not isinstance(alias, str) or not alias.strip()
+                    for alias in aliases
+                ):
+                    raise IngestArtifactError("NER 阶段实体别名格式无效")
+                normalized_input.append(
+                    {"name": name, "type": entity_type, "aliases": aliases}
+                )
+            chunk_entities.append(normalize_entities(normalized_input))
         return NERBatchResult(chunk_entities, status="success"), reference
     except (IngestArtifactError, TypeError, ValueError) as exc:
         logger.warning(
@@ -1472,25 +1483,53 @@ async def _step_neo4j_write(
     # 实体 + 关系
     entity_rows: list[dict] = []
     link_rows: list[dict] = []
-    seen_entities: set[tuple[str, str]] = set()
+    entity_rows_by_key: dict[tuple[str, str], dict] = {}
+    seen_links: set[tuple[str, str, str, int]] = set()
 
-    for chunk, ents in zip(chunks, chunk_entities):
+    for chunk, raw_ents in zip(chunks, chunk_entities, strict=False):
         chunk_id = _make_chunk_id_int(document_id, chunk.index)
+        ents = normalize_entities(
+            raw_ents,
+            aliases=getattr(settings, "kg_entity_aliases", None) or {},
+        )
         for e in ents:
             name = (e.get("name") or "").strip()
             etype = (e.get("type") or "").strip()
             if not name or not etype:
                 continue
             name = _truncate_utf8(name, _MAX_ENTITY_TAG_BYTES)
+            aliases: list[str] = []
+            for raw_alias in e.get("aliases") or []:
+                alias = _truncate_utf8(str(raw_alias).strip(), _MAX_ENTITY_TAG_BYTES)
+                if alias and alias != name and alias not in aliases:
+                    aliases.append(alias)
             key = (name, etype)
-            if key not in seen_entities:
-                seen_entities.add(key)
-                entity_rows.append(
-                    {"name": name, "type": etype, "document_id": document_id, "kb_id": kb_id_str}
+            row = entity_rows_by_key.get(key)
+            if row is None:
+                row = {
+                    "name": name,
+                    "type": etype,
+                    "document_id": document_id,
+                    "kb_id": kb_id_str,
+                    "aliases": aliases,
+                }
+                entity_rows_by_key[key] = row
+                entity_rows.append(row)
+            else:
+                for alias in aliases:
+                    if alias not in row["aliases"]:
+                        row["aliases"].append(alias)
+            link_key = (name, etype, document_id, chunk_id)
+            if link_key not in seen_links:
+                seen_links.add(link_key)
+                link_rows.append(
+                    {
+                        "name": name,
+                        "type": etype,
+                        "document_id": document_id,
+                        "chunk_id": chunk_id,
+                    }
                 )
-            link_rows.append(
-                {"name": name, "type": etype, "document_id": document_id, "chunk_id": chunk_id}
-            )
 
     if not entity_rows:
         return 0
@@ -1499,7 +1538,8 @@ async def _step_neo4j_write(
     UNWIND $rows AS row
     MERGE (e:Entity {name: row.name, type: row.type})
     ON CREATE SET e.document_ids = [row.document_id],
-                  e.kb_ids = [row.kb_id]
+                  e.kb_ids = [row.kb_id],
+                  e.aliases = coalesce(row.aliases, [])
     ON MATCH SET e.document_ids =
         CASE
             WHEN row.document_id IN coalesce(e.document_ids, [])
@@ -1511,7 +1551,15 @@ async def _step_neo4j_write(
             WHEN row.kb_id IN coalesce(e.kb_ids, [])
             THEN e.kb_ids
             ELSE coalesce(e.kb_ids, []) + row.kb_id
-        END
+        END,
+        e.aliases = reduce(
+            alias_acc = coalesce(e.aliases, []),
+            alias IN coalesce(row.aliases, []) |
+            CASE
+                WHEN alias IN alias_acc THEN alias_acc
+                ELSE alias_acc + alias
+            END
+        )
     RETURN count(e) AS n
     """.strip()
 

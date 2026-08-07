@@ -25,6 +25,7 @@ import litellm
 
 from app.core.async_utils import wait_for_named
 from app.core.config import get_settings
+from app.kg.entity_normalization import normalize_entities
 from app.llm.client import build_completion_kwargs
 
 logger = logging.getLogger(__name__)
@@ -54,7 +55,7 @@ NER_SYSTEM_PROMPT = """你是一个命名实体识别助手。从用户给的中
 
 约束：
 - 仅抽取明确出现在文本中的实体，不要推断
-- 实体名保持原文写法，不做归一化（如"北京市"不要简化为"北京"）
+- 实体名保持文本中的完整写法，后处理只按显式别名配置归一化
 - 同一实体在文本中多次出现，只输出一次
 - 文本若无实体，返回 {"entities": []}
 - type 必须是 PERSON / LOCATION / ORG / TIME / OTHER 五类之一
@@ -161,7 +162,10 @@ async def run_ner(text: str) -> NERResult:
             resp_dict = resp
 
         content = resp_dict["choices"][0]["message"]["content"]
-        entities = _parse_entities(content)
+        entities = normalize_entities(
+            _parse_entities(content),
+            aliases=getattr(settings, "kg_entity_aliases", None) or {},
+        )
         logger.debug("NER 命中 %d 个实体（文本长度 %d）", len(entities), len(text))
         return NERResult(entities, status="success")
 

@@ -160,6 +160,36 @@ async def test_run_ner_returns_parsed_entities(mock_settings, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_run_ner_normalizes_configured_aliases(mock_settings, monkeypatch):
+    """NER 输出应使用显式 canonical 名称并保留原始 alias。"""
+    mock_settings.kg_entity_aliases = {"北京市": "北京"}
+    fake_resp = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "entities": [
+                                {"name": "北京市", "type": "LOCATION"},
+                                {"name": "北京", "type": "LOCATION"},
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            }
+        ]
+    }
+    monkeypatch.setattr("app.kg.ner.litellm.acompletion", AsyncMock(return_value=fake_resp))
+
+    result = await run_ner("北京市天气")
+
+    assert result == [
+        {"name": "北京", "type": "LOCATION", "aliases": ["北京市"]}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_run_ner_returns_empty_on_json_failure(mock_settings, monkeypatch):
     """LLM 返回非 JSON 时软降级为空列表，不抛错。"""
     fake_resp = {

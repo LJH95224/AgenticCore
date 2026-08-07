@@ -235,6 +235,10 @@ class Settings(BaseSettings):
     query_ner_timeout_s: float = Field(default=8.0, alias="QUERY_NER_TIMEOUT_S")
     # 图谱锚定单实体 Cypher 查询硬超时（秒），多实体并发时使用
     graph_anchor_timeout_s: float = Field(default=5.0, alias="GRAPH_ANCHOR_TIMEOUT_S")
+    # 显式实体别名映射，JSON 对象格式为 {"别名": "规范名称"}；默认不做猜测合并
+    kg_entity_aliases: dict[str, str] = Field(
+        default_factory=dict, alias="KG_ENTITY_ALIASES"
+    )
 
     # --- IDP 智能文档处理（IDP-03 / IDP-04 / IDP-05） ---
     # 表格描述 / 段落摘要 / 文档元数据三步统一用此 LLM；留空则复用 LITELLM_MODEL

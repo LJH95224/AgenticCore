@@ -40,7 +40,8 @@ RETURN d.document_id AS document_id
 UPSERT_ENTITY_CYPHER = """
 MERGE (e:Entity {name: $name, type: $type})
 ON CREATE SET e.document_ids = [$document_id],
-              e.kb_ids = [$kb_id]
+              e.kb_ids = [$kb_id],
+              e.aliases = coalesce($aliases, [])
 ON MATCH SET e.document_ids =
     CASE
         WHEN $document_id IN coalesce(e.document_ids, [])
@@ -51,8 +52,16 @@ ON MATCH SET e.document_ids =
     CASE
         WHEN $kb_id IN coalesce(e.kb_ids, [])
         THEN e.kb_ids
-        ELSE coalesce(e.kb_ids, []) + $kb_id
-    END
+    ELSE coalesce(e.kb_ids, []) + $kb_id
+    END,
+    e.aliases = reduce(
+        alias_acc = coalesce(e.aliases, []),
+        alias IN coalesce($aliases, []) |
+        CASE
+            WHEN alias IN alias_acc THEN alias_acc
+            ELSE alias_acc + alias
+        END
+    )
 RETURN e.name AS name, e.type AS type
 """.strip()
 
@@ -67,13 +76,22 @@ RETURN e.name AS name, d.document_id AS document_id, r.chunk_id AS chunk_id
 BULK_UPSERT_ENTITIES_CYPHER = """
 UNWIND $rows AS row
 MERGE (e:Entity {name: row.name, type: row.type})
-ON CREATE SET e.document_ids = [row.document_id]
+ON CREATE SET e.document_ids = [row.document_id],
+              e.aliases = coalesce(row.aliases, [])
 ON MATCH SET e.document_ids =
     CASE
         WHEN row.document_id IN coalesce(e.document_ids, [])
         THEN e.document_ids
         ELSE coalesce(e.document_ids, []) + row.document_id
-    END
+    END,
+    e.aliases = reduce(
+        alias_acc = coalesce(e.aliases, []),
+        alias IN coalesce(row.aliases, []) |
+        CASE
+            WHEN alias IN alias_acc THEN alias_acc
+            ELSE alias_acc + alias
+        END
+    )
 RETURN count(e) AS n
 """.strip()
 
@@ -135,6 +153,7 @@ async def _upsert_entity_tx(
     entity_type: str,
     document_id: str,
     kb_id: str,
+    aliases: list[str] | None,
 ) -> tuple[str, str]:
     result = await tx.run(
         UPSERT_ENTITY_CYPHER,
@@ -142,6 +161,7 @@ async def _upsert_entity_tx(
         type=entity_type,
         document_id=document_id,
         kb_id=kb_id,
+        aliases=aliases or [],
     )
     record = await result.single()
     return record["name"], record["type"]
@@ -153,6 +173,7 @@ async def upsert_entity(
     entity_type: str,
     document_id: str,
     kb_id: str,
+    aliases: list[str] | None = None,
 ) -> tuple[str, str]:
     """MERGE Entity 节点（按 name + type 复合键幂等）。
 
@@ -163,7 +184,7 @@ async def upsert_entity(
     settings = get_settings()
     async with driver.session(database=settings.neo4j_database) as sess:
         return await sess.execute_write(
-            _upsert_entity_tx, name, entity_type, document_id, kb_id
+            _upsert_entity_tx, name, entity_type, document_id, kb_id, aliases
         )
 
 
