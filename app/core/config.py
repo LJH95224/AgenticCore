@@ -206,8 +206,26 @@ class Settings(BaseSettings):
     # --- Trace 可观测性（OBS-01/02） ---
     # 启用后，每次 /v2/query 调用自动写 trace 到 agent_traces 表
     trace_enable: bool = Field(default=True, alias="TRACE_ENABLE")
-    # Trace 数据保留天数（过期记录由定期清理 cron 清理）
-    trace_retention_days: int = Field(default=90, alias="TRACE_RETENTION_DAYS")
+    # Trace 数据保留天数（过期记录由定期清理任务清理）
+    trace_retention_days: int = Field(
+        default=90, alias="TRACE_RETENTION_DAYS", ge=1, le=3650
+    )
+    # Analytics 与 Trace 分开保留，避免长期聚合数据被短周期 Trace 策略误删
+    analytics_retention_days: int = Field(
+        default=90, alias="ANALYTICS_RETENTION_DAYS", ge=1, le=3650
+    )
+    # 观测数据过期清理总开关；关闭时保留数据，不影响线上查询链路
+    retention_cleanup_enable: bool = Field(
+        default=True, alias="RETENTION_CLEANUP_ENABLE"
+    )
+    # 观测数据清理任务周期，默认每天一次
+    retention_cleanup_interval_s: int = Field(
+        default=86400, alias="RETENTION_CLEANUP_INTERVAL_S", ge=60
+    )
+    # 单次删除批量，避免大表过期清理持有长事务锁
+    retention_cleanup_batch_size: int = Field(
+        default=1000, alias="RETENTION_CLEANUP_BATCH_SIZE", ge=1, le=10000
+    )
 
     # --- Langfuse 线上观测（P5） ---
     # Langfuse 是 PG Trace 的可选旁路；未开启、未配置密钥或 SDK 不可用时 fail-open。

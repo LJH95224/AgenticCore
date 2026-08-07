@@ -39,6 +39,11 @@ IdP 厂商保持可替换，配置至少包括 issuer、audience、JWKS URL、�
 开发环境可以使用显式 `off` 或 `shadow` 模式，但生产启动检查必须要求 `enforce`，不能以
 `RAG_DEFAULT_ROLE=ALL` 作为生产默认权限。
 
+AgenticCore 按独立系统建设，不依赖某个上游用户服务的源码或数据库。若部署环境已有 Java
+用户/身份服务，后续通过 OIDC/OAuth2、JWT/JWKS 或明确版本化的授权 API 做适配；Java 服务是
+可替换的外部身份提供方，而不是 AgenticCore 的内部模块。本阶段不建设本地登录、密码、用户
+资料或第二套用户模块。
+
 ### 2. 用不可变 Principal 贯穿请求，不信任客户端租户字段
 
 FastAPI 认证依赖生成不可变 `Principal`，至少包含 `subject_id`、内部 `tenant_id`、规范化角色、
@@ -70,6 +75,10 @@ token `jti`（如有）和认证来源，并放入请求级 ContextVar。检索�
 对于带 `kb_id` 或 `session_id` 的表，迁移和 ORM 应使用组合外键或等价的服务层不变量，防止
 `tenant_id` 与父资源不一致。Milvus Collection 和 Neo4j 节点继续按现有 `kb_id` 命名/属性隔离，
 但只有完成 PG 授权的 KB 才能进入向量或图谱调用。
+
+上述租户和成员关系是 AgenticCore 资源授权的可选本地投影，不等同于本地用户模块。若外部
+身份/授权服务能够稳定提供 KB/session 级授权查询，可以由 AgenticCore 通过适配器消费授权结果，
+再根据延迟、可用性和审计要求决定是否落地最小权限投影。
 
 ### 4. 后台任务显式传递执行上下文
 
@@ -137,8 +146,8 @@ ContextVar 跨进程传播。任务执行时重新加载租户/资源状态并�
   可分阶段灰度，应用回滚不依赖破坏性数据库 downgrade。
 - 代价：新增租户、成员关系和组合索引；所有服务查询、任务参数和测试 fixture 都要显式带租户；
   OIDC/JWKS 不可用时生产必须 fail-closed，健康检查和本地开发需要明确豁免边界。
-- 未决项：具体 IdP、JWT claim 名称、租户管理员来源、权限管理 UI 和 RLS 开启时点，需在实现 ADR
-  评审或迁移前根据部署环境确定，不在本 ADR 中绑定厂商。
+- 未决项：具体 IdP、Java 服务的 JWT claim 名称或授权 API、租户管理员来源、权限管理 UI 和
+  RLS 开启时点，需在实现 ADR 评审或迁移前根据部署环境确定，不在本 ADR 中绑定厂商。
 
 ## 验收门槛
 
