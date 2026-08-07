@@ -214,6 +214,10 @@ class Settings(BaseSettings):
     analytics_retention_days: int = Field(
         default=90, alias="ANALYTICS_RETENTION_DAYS", ge=1, le=3650
     )
+    # 评估任务及其 JSONB 结果保留天数，避免评估数据无限增长
+    eval_retention_days: int = Field(
+        default=365, alias="EVAL_RETENTION_DAYS", ge=1, le=3650
+    )
     # 观测数据过期清理总开关；关闭时保留数据，不影响线上查询链路
     retention_cleanup_enable: bool = Field(
         default=True, alias="RETENTION_CLEANUP_ENABLE"

@@ -45,7 +45,7 @@ _TASK_MODULES: list[str] = [
     "app.tasks.reaper_task",
     # 阶段：KB / KbFile 外存清理补偿周期任务
     "app.tasks.cleanup_reaper_task",
-    # 阶段：Trace / Analytics 过期数据清理
+    # 阶段：Trace / Analytics / 评估任务过期数据清理
     "app.tasks.retention_cleanup_task",
 ]
 

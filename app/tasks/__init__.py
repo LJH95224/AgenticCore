@@ -10,7 +10,7 @@
 - app.tasks.session_task.generate_session_{title,summary}_task（会话标题/摘要生成）★ 2026-06-11 已实现
 - app.tasks.eval_task.run_evaluation_task（RAGAS 评估）★ 2026-06-16 已实现
 - app.tasks.reaper_task.reap_stale_processing_files（卡死回收）★ 2026-06-22 已实现
-- app.tasks.retention_cleanup_task.purge_expired_observability（Trace/Analytics 过期清理）★ 2026-08-07 已实现
+- app.tasks.retention_cleanup_task.purge_expired_observability（Trace/Analytics/评估任务过期清理）★ 2026-08-07 已实现
 """
 
 from app.tasks.celery_app import celery_app
