@@ -39,6 +39,18 @@ class QueryOptions(BaseModel):
         le=1.0,
         description="Reranker 过滤阈值（HRE-05）",
     )
+    rrf_k: int | None = Field(
+        default=None,
+        ge=1,
+        le=1000,
+        description="RRF 融合常数（P2 调优变量）",
+    )
+    rerank_top_n: int | None = Field(
+        default=None,
+        ge=1,
+        le=100,
+        description="送入 Reranker 的候选数量（P2 调优变量）",
+    )
     enable_faithfulness_check: bool | None = Field(
         default=None,
         description="是否启用答案自检（CHC-04）；None 跟随配置，默认 False",

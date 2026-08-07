@@ -191,7 +191,9 @@ class Settings(BaseSettings):
     # 启用后，入库时同时写入稀疏向量（BM25），检索时向量+BM25 双路 RRF 融合
     bm25_enable: bool = Field(default=True, alias="BM25_ENABLE")
     # RRF 融合常数 k（默认 60，标准值）
-    rrf_k: int = Field(default=60, alias="RRF_K")
+    rrf_k: int = Field(default=60, alias="RRF_K", ge=1, le=1000)
+    # Reranker 候选数量；最终返回数量仍由 top_k 控制
+    rerank_top_n: int = Field(default=30, alias="RERANK_TOP_N", ge=1, le=100)
 
     # --- Trace 可观测性（OBS-01/02） ---
     # 启用后，每次 /v2/query 调用自动写 trace 到 agent_traces 表

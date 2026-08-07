@@ -67,6 +67,8 @@ async def v2_retrieve(
                         reranker_enable=body.rerank,
                         similarity_threshold=body.similarity_threshold,
                         bm25_enable=bm25_effective,
+                        rrf_k=body.rrf_k,
+                        rerank_top_n=body.rerank_top_n,
                     )
                     retrieve_step.step_output = {
                         "hit_count": len(results),
@@ -102,6 +104,8 @@ async def v2_retrieve(
                                     reranker_enable=body.rerank,
                                     similarity_threshold=body.similarity_threshold,
                                     bm25_enable=bm25_effective,
+                                    rrf_k=body.rrf_k,
+                                    rerank_top_n=body.rerank_top_n,
                                 ),
                                 timeout=settings.light_graph_timeout_s,
                             )

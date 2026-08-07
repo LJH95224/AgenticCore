@@ -461,6 +461,7 @@ async def _do_retrieve(
     """
     tags_kw = entity_tags or None
     search_top_k = top_k or resolved.top_k
+    rerank_candidate_top_n = getattr(resolved, "rerank_top_n", 30)
 
     if resolved.query_rewrite == "multi_query" and rewrite_result.sub_queries:
         queries = list(rewrite_result.sub_queries) + [body.query]
@@ -472,6 +473,7 @@ async def _do_retrieve(
             reranker_enable=resolved.reranker_enable,
             similarity_threshold=resolved.similarity_threshold,
             bm25_enable=resolved.bm25_enable,
+            rerank_top_n=rerank_candidate_top_n,
         )
 
     # none / hyde / multi_query 但子查询为空（软降级）→ 单路检索
@@ -483,6 +485,8 @@ async def _do_retrieve(
         reranker_enable=resolved.reranker_enable,
         similarity_threshold=resolved.similarity_threshold,
         bm25_enable=resolved.bm25_enable,
+        rrf_k=resolved.rrf_k,
+        rerank_top_n=rerank_candidate_top_n,
     )
 
 
@@ -495,6 +499,7 @@ async def _multi_query_search(
     reranker_enable: bool = True,
     similarity_threshold: float | None = None,
     bm25_enable: bool | None = None,
+    rerank_top_n: int = 30,
 ) -> list[HybridSearchResult]:
     """N 路检索结果 RRF 二次融合，按 chunk_id 去重 + rank-based 重算分数。
 
@@ -504,7 +509,9 @@ async def _multi_query_search(
         hybrid_search(query=q, top_k=top_k, entity_tags=entity_tags,
                       reranker_enable=reranker_enable,
                       similarity_threshold=similarity_threshold,
-                      bm25_enable=bm25_enable)
+                      bm25_enable=bm25_enable,
+                      rrf_k=rrf_k,
+                      rerank_top_n=rerank_top_n)
         for q in queries
     ]
     settings = get_settings()

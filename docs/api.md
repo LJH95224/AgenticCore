@@ -486,6 +486,8 @@ while (true) {
 | `query_rewrite` | str\|null | `none` / `hyde` / `multi_query` | 改写策略（HRE-01）；非法值 → `400/40011` |
 | `enable_graph_rag` | bool\|null | — | Graph RAG 锚定（HRE-02） |
 | `similarity_threshold` | float\|null | 0~1 | Reranker 过滤阈值（HRE-05） |
+| `rrf_k` | int\|null | 1~1000 | RRF 融合常数；用于 P2 单变量实验 |
+| `rerank_top_n` | int\|null | 1~100 | 送入 Reranker 的候选数量；用于 P2 单变量实验 |
 | `enable_faithfulness_check` | bool\|null | — | 答案自检（CHC-04），默认关 |
 
 ```json
@@ -556,6 +558,8 @@ while (true) {
 | `enable_bm25` | bool\|null | — | null | |
 | `rerank` | bool | — | true | |
 | `similarity_threshold` | float\|null | — | null | 0~1 |
+| `rrf_k` | int\|null | — | null | RRF 融合常数；null 跟随 Settings |
+| `rerank_top_n` | int\|null | — | null | Reranker 候选数量；null 跟随 Settings |
 
 **响应**（直接返回）：
 

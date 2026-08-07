@@ -36,6 +36,13 @@ class EvalRetrievalOptions(BaseModel):
     bm25_enable: bool | None = Field(default=None, description="是否启用 BM25")
     query_rewrite: str | None = Field(default=None, description="Query 改写策略（none/hyde/multi_query）")
     similarity_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    rrf_k: int | None = Field(default=None, ge=1, le=1000, description="RRF 融合常数")
+    rerank_top_n: int | None = Field(
+        default=None,
+        ge=1,
+        le=100,
+        description="送入 Reranker 的候选数量",
+    )
 
 
 class EvalCreateRequest(BaseModel):

@@ -25,7 +25,6 @@ from app.schemas.v2.query import VALID_QUERY_REWRITE, QueryOptions
 # 当 API / KB / settings 三层都没给时使用；不放进 Settings 是因为这些值
 # 与 PRD §HRE-06 表中的"默认值"绑定，属于业务常量而非环境配置
 _FALLBACK_TOP_K = 5
-_FALLBACK_RERANK_TOP_N = 30
 _FALLBACK_SIMILARITY_THRESHOLD = 0.3
 
 
@@ -120,7 +119,13 @@ def resolve_options(
     )
 
     top_k = _pick(options.top_k, kb_cfg, "top_k", _FALLBACK_TOP_K)
-    rerank_top_n = _pick(None, kb_cfg, "rerank_top_n", _FALLBACK_RERANK_TOP_N)
+    rrf_k = _pick(options.rrf_k, kb_cfg, "rrf_k", getattr(settings, "rrf_k", 60))
+    rerank_top_n = _pick(
+        options.rerank_top_n,
+        kb_cfg,
+        "rerank_top_n",
+        getattr(settings, "rerank_top_n", 30),
+    )
     similarity_threshold = _pick(
         options.similarity_threshold,
         kb_cfg,
@@ -136,8 +141,8 @@ def resolve_options(
         query_rewrite=str(query_rewrite),
         enable_graph_rag=bool(enable_graph_rag),
         enable_faithfulness_check=bool(enable_faithfulness_check),
-        rrf_k=int(settings.rrf_k),
-        rerank_top_n=int(rerank_top_n),
+        rrf_k=max(1, int(rrf_k)),
+        rerank_top_n=max(1, int(rerank_top_n)),
     )
 
 

@@ -23,6 +23,14 @@ class RetrieveRequest(BaseModel):
         default=None, ge=0.0, le=1.0,
         description="Reranker 过滤阈值",
     )
+    rrf_k: int | None = Field(
+        default=None, ge=1, le=1000,
+        description="RRF 融合常数（P2 调优变量）",
+    )
+    rerank_top_n: int | None = Field(
+        default=None, ge=1, le=100,
+        description="送入 Reranker 的候选数量（P2 调优变量）",
+    )
 
 
 class RetrieveChunkItem(BaseModel):
