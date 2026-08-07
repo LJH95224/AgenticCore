@@ -24,6 +24,8 @@ from pydantic import ValidationError
 from app.agent.context import consume_current_evaluation_fault
 from app.agent.state import AgentState
 from app.core.async_utils import wait_for_named
+from app.core.config import get_settings
+from app.observability.langfuse import observe_span
 from app.tools import get_tool_map
 
 logger = logging.getLogger(__name__)
@@ -109,7 +111,23 @@ def make_call_model_node(llm_with_tools):
             }
 
         messages = state["messages"]
-        response = await llm_with_tools.ainvoke(messages, config=config)
+        settings = get_settings()
+        with observe_span(
+            "model",
+            input={"message_count": len(messages), "tools_enabled": True},
+            kind="generation",
+            model=getattr(settings, "litellm_model", None),
+        ) as model_span:
+            response = await llm_with_tools.ainvoke(messages, config=config)
+            model_span.end(
+                output={
+                    "content_len": len(response.content or "")
+                    if isinstance(response.content, str)
+                    else 0,
+                    "tool_call_count": len(getattr(response, "tool_calls", []) or []),
+                },
+                usage=_extract_message_usage(response),
+            )
 
         logger.info(
             "call_model 完成：tool_calls=%s remaining=%d",
@@ -180,11 +198,19 @@ async def _execute_tool_call(
     evaluation_fault = consume_current_evaluation_fault()
 
     async def _invoke_tool() -> Any:
-        if evaluation_fault == "tool_failure":
-            raise RuntimeError("评估故障注入：工具执行失败")
-        if evaluation_fault == "tool_timeout":
-            await asyncio.sleep(tool_timeout + 1)
-        return await tool.ainvoke(validated_args, config=config)
+        with observe_span(
+            "tool",
+            input={"name": name, "arg_keys": sorted(str(key) for key in validated_args)[:20]},
+            kind="tool",
+        ) as tool_span:
+            if evaluation_fault == "tool_failure":
+                raise RuntimeError("评估故障注入：工具执行失败")
+            if evaluation_fault == "tool_timeout":
+                await asyncio.sleep(tool_timeout + 1)
+            result = await tool.ainvoke(validated_args, config=config)
+            content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            tool_span.end(output={"output_len": len(content), "error": False})
+            return result
 
     try:
         result = await wait_for_named(
@@ -322,3 +348,30 @@ def should_continue(state: AgentState) -> str:
 def _truncate(s: str, limit: int = 200) -> str:
     """截断长字符串用于日志/SSE 控制流摘要。"""
     return s if len(s) <= limit else s[:limit] + "..."
+
+
+def _extract_message_usage(message: Any) -> dict[str, int] | None:
+    """从 LangChain 响应中提取 token 用量，缺失时保持未知。"""
+    usage = getattr(message, "usage_metadata", None)
+    if not isinstance(usage, dict):
+        metadata = getattr(message, "response_metadata", None)
+        usage = metadata.get("token_usage") if isinstance(metadata, dict) else None
+    if not isinstance(usage, dict):
+        return None
+
+    result: dict[str, int] = {}
+    for source, target in (
+        ("input_tokens", "input_tokens"),
+        ("prompt_tokens", "input_tokens"),
+        ("output_tokens", "output_tokens"),
+        ("completion_tokens", "output_tokens"),
+        ("total_tokens", "total_tokens"),
+    ):
+        value = usage.get(source)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            result[target] = int(value)
+    if "total_tokens" not in result:
+        total = result.get("input_tokens", 0) + result.get("output_tokens", 0)
+        if total:
+            result["total_tokens"] = total
+    return result or None

@@ -209,6 +209,24 @@ class Settings(BaseSettings):
     # Trace 数据保留天数（过期记录由定期清理 cron 清理）
     trace_retention_days: int = Field(default=90, alias="TRACE_RETENTION_DAYS")
 
+    # --- Langfuse 线上观测（P5） ---
+    # Langfuse 是 PG Trace 的可选旁路；未开启、未配置密钥或 SDK 不可用时 fail-open。
+    langfuse_enabled: bool = Field(default=False, alias="LANGFUSE_ENABLED")
+    langfuse_public_key: str | None = Field(default=None, alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: str | None = Field(default=None, alias="LANGFUSE_SECRET_KEY")
+    langfuse_host: str = Field(
+        default="https://cloud.langfuse.com", alias="LANGFUSE_HOST"
+    )
+    langfuse_environment: str | None = Field(default=None, alias="LANGFUSE_ENVIRONMENT")
+    langfuse_release: str | None = Field(default=None, alias="LANGFUSE_RELEASE")
+    langfuse_sample_rate: float = Field(
+        default=1.0, alias="LANGFUSE_SAMPLE_RATE", ge=0.0, le=1.0
+    )
+    langfuse_flush_at: int = Field(default=1, alias="LANGFUSE_FLUSH_AT", ge=1, le=1000)
+    langfuse_flush_timeout_s: float = Field(
+        default=2.0, alias="LANGFUSE_FLUSH_TIMEOUT_S", gt=0.0, le=30.0
+    )
+
     # --- Query 增强（HRE-01 / HRE-02） ---
     # Query 改写器使用的 LLM 模型；留空则复用 LITELLM_MODEL
     # 想用更便宜/更快的轻量模型做 HyDE / multi_query 时，可独立指定

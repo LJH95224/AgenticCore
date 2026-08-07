@@ -118,6 +118,14 @@ EMBEDDING_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxx
 EMBEDDING_API_BASE=https://api.siliconflow.cn/v1
 EMBEDDING_DIMENSION=4096
 
+# --- Langfuse（可选旁路；未配置或不可用时不阻断主链路） ---
+LANGFUSE_ENABLED=false
+LANGFUSE_PUBLIC_KEY=pk-xxxxxxxxxxxxxxxxxxxxxxx
+LANGFUSE_SECRET_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxx
+LANGFUSE_HOST=https://cloud.langfuse.com
+LANGFUSE_ENVIRONMENT=development
+LANGFUSE_RELEASE=local
+
 # --- Reranker（可选；none = 跳过精排） ---
 RERANKER_TYPE=api
 RERANKER_MODEL=Qwen/Qwen3-Reranker-8B
@@ -301,6 +309,7 @@ alembic revision --autogenerate -m "add foo column"       # 生成新迁移
 | 数据库 | `DATABASE_URL`（必须 `postgresql+asyncpg://`） |
 | LLM 网关 | `LITELLM_MODEL` / `LITELLM_API_KEY` / `LITELLM_API_BASE` |
 | Embedding | `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` |
+| Langfuse（可选） | `LANGFUSE_ENABLED` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` |
 | Milvus | `MILVUS_URI` / `MILVUS_TOKEN` |
 | Neo4j | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` |
 | Redis / Celery | `REDIS_URL` / `CELERY_BROKER_URL` / `CELERY_RESULT_BACKEND` |
