@@ -7,7 +7,7 @@
 
 import re
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, field_validator
@@ -64,6 +64,10 @@ class Settings(BaseSettings):
         default="agenticcore_test", alias="TEST_DATABASE_SCHEMA"
     )
     test_database_url: str | None = Field(default=None, alias="TEST_DATABASE_URL")
+    # 数据库启动策略：开发/测试默认 create_all，正式环境必须显式使用 Alembic
+    database_bootstrap_mode: Literal["create_all", "alembic_only"] = Field(
+        default="create_all", alias="DATABASE_BOOTSTRAP_MODE"
+    )
 
     # 评估故障注入只允许开发/评估环境显式开启，生产环境默认拒绝请求字段。
     evaluation_fault_injection_enable: bool = Field(

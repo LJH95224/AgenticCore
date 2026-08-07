@@ -146,7 +146,7 @@ REDIS_URL=redis://127.0.0.1:6379/0
 uv run alembic upgrade head
 ```
 
-> 启动期也会跑 `_create_all_with_retry` + `_ensure_v2_compat_columns` 兜底建表 / 补列，但**生产部署务必先跑 Alembic**。
+> 开发/测试默认由启动期 `_create_all_with_retry` + `_ensure_v2_compat_columns` 兜底建表 / 补列；生产或预发布必须设置 `APP_ENV=production`（或 `staging`）与 `DATABASE_BOOTSTRAP_MODE=alembic_only`，并在启动前执行 Alembic。
 
 ### 5. 启动 API
 
@@ -305,7 +305,7 @@ alembic revision --autogenerate -m "add foo column"       # 生成新迁移
 
 | 类别 | 关键变量 |
 |------|---------|
-| 应用 | `APP_ENV` / `APP_DEBUG` / `CORS_ALLOW_ORIGINS` |
+| 应用 | `APP_ENV` / `APP_DEBUG` / `CORS_ALLOW_ORIGINS` / `DATABASE_BOOTSTRAP_MODE` |
 | 数据库 | `DATABASE_URL`（必须 `postgresql+asyncpg://`） |
 | LLM 网关 | `LITELLM_MODEL` / `LITELLM_API_KEY` / `LITELLM_API_BASE` |
 | Embedding | `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` |
