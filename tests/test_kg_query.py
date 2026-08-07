@@ -12,7 +12,6 @@ import pytest
 from app.kg.query import _clamp_hops, build_cypher, format_paths
 from app.kg.tool import query_knowledge_graph
 
-
 # ──────────────────── _clamp_hops ────────────────────
 
 
@@ -164,6 +163,22 @@ def test_tool_name_and_args_schema_for_llm():
     assert "entity_type" in props
     assert "relation_types" in props
     assert "max_hops" in props
+
+
+def test_tool_schema_rejects_invalid_filters_and_extra_fields():
+    """图谱工具 schema 应限制枚举、跳数和额外字段。"""
+    from pydantic import ValidationError
+
+    schema = query_knowledge_graph.args_schema
+
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "entity_type": "UNKNOWN"})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "max_hops": 0})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "relation_types": []})
+    with pytest.raises(ValidationError):
+        schema.model_validate({"entity_name": "台风", "kb_ids": ["越权"]})
 
 
 def test_tool_registered_in_tool_map():

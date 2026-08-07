@@ -21,7 +21,6 @@ from app.agent.context import (
     set_current_kb_ids,
 )
 
-
 # ──────────────── contextvar 三态 ────────────────
 
 
@@ -231,7 +230,6 @@ async def test_search_per_collection_failure_does_not_break_others(
     from app.rag.naming import build_kb_collection_name
 
     a_name = build_kb_collection_name(kb_a)
-    b_name = build_kb_collection_name(kb_b)
 
     # kb_a 抛错；kb_b 正常返结果
     def _search(collection_name, **kw):
@@ -275,7 +273,6 @@ async def test_search_merges_and_resorts_across_collections(
     set_current_kb_ids([kb_a, kb_b])
 
     a_name = build_kb_collection_name(kb_a)
-    b_name = build_kb_collection_name(kb_b)
 
     def _search(collection_name, **kw):
         if collection_name == a_name:
@@ -343,8 +340,8 @@ def test_build_cypher_combines_kb_ids_with_other_filters():
     assert "start.type = $entity_type" in c
     assert "ALL(rel IN r" in c
     assert "ANY(x IN coalesce(start.kb_ids, []) WHERE x IN $kb_ids)" in c
-    # 三个条件用 AND 串联
-    assert c.count("AND") == 2
+    # 四个顶层条件用三个 AND 串联；嵌套 ANY/ALL 的 WHERE 不参与计数。
+    assert c.count("AND") == 3
 
 
 async def test_query_kg_tool_empty_kb_ids_returns_skip_text(monkeypatch):

@@ -120,8 +120,16 @@ class Settings(BaseSettings):
     litellm_timeout: float = Field(default=60.0, alias="LITELLM_TIMEOUT")
     litellm_num_retries: int = Field(default=2, alias="LITELLM_NUM_RETRIES")
 
-    # --- Agent 控制（3.3 阶段使用，先预留默认值） ---
+    # --- Agent 控制（P4） ---
     agent_max_iterations: int = Field(default=5, alias="AGENT_MAX_ITERATIONS")
+    # 单次请求所有工具调用（含重试和同轮并行调用）的总预算
+    agent_max_tool_calls: int = Field(
+        default=8, alias="AGENT_MAX_TOOL_CALLS", ge=1, le=50
+    )
+    # Agent 图执行总硬超时；超时由 runner 转成可落库的降级 done 事件
+    agent_total_timeout_s: float = Field(
+        default=15.0, alias="AGENT_TOTAL_TIMEOUT_S", gt=0.0, le=300.0
+    )
 
     # --- Milvus 向量库（3.5 阶段启用） ---
     # PyMilvus 2.6+ 的 MilvusClient 同时兼容本地 standalone 与 Zilliz Cloud：

@@ -14,8 +14,10 @@ LLM 不可见 kb_ids 参数（由 endpoint 层从用户请求注入）。
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 from langchain_core.tools import tool
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agent.context import get_current_kb_ids
 from app.kg.neo4j_client import get_neo4j_driver
@@ -23,8 +25,57 @@ from app.kg.query import execute_graph_query, format_paths
 
 logger = logging.getLogger(__name__)
 
+EntityType = Literal["PERSON", "LOCATION", "ORG", "TIME", "OTHER"]
+RelationType = Literal["MENTIONED_IN", "RELATED_TO"]
 
-@tool
+
+class QueryKnowledgeGraphInput(BaseModel):
+    """暴露给 Agent 的图谱查询参数契约。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    entity_name: str = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="要查询的实体规范名或已知别名",
+    )
+    entity_type: EntityType | None = Field(
+        default=None,
+        description="实体类型：PERSON、LOCATION、ORG、TIME 或 OTHER",
+    )
+    relation_types: list[RelationType] | None = Field(
+        default=None,
+        max_length=2,
+        description="关系类型过滤，可选 MENTIONED_IN 或 RELATED_TO",
+    )
+    max_hops: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="最大跳数，范围 1 到 5",
+    )
+
+    @field_validator("entity_name")
+    @classmethod
+    def reject_blank_entity_name(cls, value: str) -> str:
+        """拒绝空白实体，避免无条件扩大图谱查询。"""
+        if not value:
+            raise ValueError("entity_name 不能为空")
+        return value
+
+    @field_validator("relation_types")
+    @classmethod
+    def reject_empty_relation_types(
+        cls, value: list[RelationType] | None
+    ) -> list[RelationType] | None:
+        """未使用关系过滤时省略字段，不发送空列表。"""
+        if value is not None and not value:
+            raise ValueError("relation_types 不能为空列表；未使用时请省略")
+        return value
+
+
+@tool(args_schema=QueryKnowledgeGraphInput)
 async def query_knowledge_graph(
     entity_name: str,
     entity_type: str | None = None,
@@ -87,4 +138,4 @@ async def query_knowledge_graph(
     return format_paths(entity_name, entity_type, records)
 
 
-__all__ = ["query_knowledge_graph"]
+__all__ = ["query_knowledge_graph", "QueryKnowledgeGraphInput"]

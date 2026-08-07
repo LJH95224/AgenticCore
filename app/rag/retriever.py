@@ -20,13 +20,68 @@ ToolMessage(status="error")，触发 AGT-04 错误反思链路 —— 本层不�
 from __future__ import annotations
 
 import logging
+from typing import Annotated
 
 from langchain_core.tools import tool
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agent.context import get_current_kb_ids
-from app.rag.filters import _build_filter_expr, _milvus_str, get_current_role
+from app.rag.filters import _build_filter_expr, get_current_role
 
 logger = logging.getLogger(__name__)
+
+
+class SearchKnowledgeBaseInput(BaseModel):
+    """暴露给 Agent 的检索参数契约。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=1000,
+        description="浓缩后的检索问题或关键概念，不要传整段对话",
+    )
+    top_k: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description="返回片段数，范围 1 到 50",
+    )
+    doc_type: str | None = Field(
+        default=None,
+        max_length=64,
+        description="仅在用户明确限定文档类型时传入",
+    )
+    document_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="仅在已知具体文档 ID 时传入",
+    )
+    entity_tags: Annotated[
+        list[str] | None,
+        Field(max_length=10, description="图谱补召回得到的实体标签，最多 10 个"),
+    ] = None
+
+    @field_validator("query", "doc_type", "document_id")
+    @classmethod
+    def reject_blank_text(cls, value: str | None) -> str | None:
+        """拒绝模型常见的空字符串占位参数。"""
+        if value is not None and not value:
+            raise ValueError("参数不能是空字符串；未使用的可选参数请省略")
+        return value
+
+    @field_validator("entity_tags")
+    @classmethod
+    def validate_entity_tags(cls, value: list[str] | None) -> list[str] | None:
+        """拒绝空列表及空标签，避免生成无效过滤条件。"""
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("entity_tags 不能为空列表；未使用时请省略")
+        if any(not tag for tag in value):
+            raise ValueError("entity_tags 不能包含空字符串")
+        return value
 
 
 # ──────────────────── 权限解析 / 过滤表达式（共享） ────────────────────
@@ -122,7 +177,7 @@ async def _do_search(
 # ──────────────────── 暴露给 LLM 的 Tool ────────────────────
 
 
-@tool
+@tool(args_schema=SearchKnowledgeBaseInput)
 async def search_knowledge_base(
     query: str,
     top_k: int = 5,
@@ -159,6 +214,7 @@ async def search_knowledge_base(
 
 __all__ = [
     "search_knowledge_base",
+    "SearchKnowledgeBaseInput",
     "get_current_role",
     "_build_filter_expr",  # 暴露给单测
     "_format_hits",        # 暴露给单测

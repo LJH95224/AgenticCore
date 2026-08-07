@@ -69,6 +69,26 @@ async def test_call_model_decrements_iterations():
     assert result["messages"][0].content == "ok"
 
 
+@pytest.mark.asyncio
+async def test_call_model_stops_when_tool_budget_is_exhausted():
+    """工具预算耗尽时不应再次调用模型，直接返回稳定降级文本。"""
+    mock_llm = AsyncMock()
+    mock_llm.ainvoke = AsyncMock(side_effect=AssertionError("不应该被调用"))
+
+    node = make_call_model_node(mock_llm)
+    result = await node(
+        {
+            "messages": [HumanMessage(content="x")],
+            "remaining_iterations": 3,
+            "remaining_tool_calls": 0,
+        },
+        config={},
+    )
+
+    mock_llm.ainvoke.assert_not_called()
+    assert "工具调用预算" in result["messages"][0].content
+
+
 # ────────────── AGT-04：错误反思 ──────────────
 
 
@@ -150,6 +170,102 @@ async def test_tool_node_unknown_tool(monkeypatch):
     tm = result["messages"][0]
     assert tm.status == "error"
     assert "未注册" in tm.content
+
+
+@pytest.mark.asyncio
+async def test_tool_node_returns_validation_feedback_without_running_tool(monkeypatch):
+    """工具参数不符合 schema 时应反馈字段问题，不应进入底层检索。"""
+    from app.rag.retriever import search_knowledge_base
+
+    monkeypatch.setattr(
+        "app.agent.nodes.get_tool_map",
+        lambda: {"search_knowledge_base": search_knowledge_base},
+    )
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "search_knowledge_base",
+                "args": {"query": "台风", "top_k": 0},
+                "id": "call-invalid",
+            }
+        ],
+    )
+
+    with patch("app.agent.nodes.get_stream_writer", return_value=lambda _x: None):
+        result = await tool_node({"messages": [ai_msg]}, config={})
+
+    message = result["messages"][0]
+    assert message.status == "error"
+    assert "参数校验失败" in message.content
+    assert "top_k" in message.content
+
+
+@pytest.mark.asyncio
+async def test_tool_node_executes_same_round_tool_calls_in_parallel(monkeypatch):
+    """同一轮的多个工具调用应并行启动，避免延迟按调用数线性叠加。"""
+    import asyncio
+
+    both_started = asyncio.Event()
+    started = 0
+
+    async def _parallel_tool(args, config=None):
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=0.3)
+        return f"ok:{args['value']}"
+
+    from types import SimpleNamespace
+
+    fake_tool = SimpleNamespace(ainvoke=_parallel_tool, name="parallel_tool")
+    monkeypatch.setattr(
+        "app.agent.nodes.get_tool_map", lambda: {"parallel_tool": fake_tool}
+    )
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: type("S", (), {"tool_timeout_s": {"parallel_tool": 1.0, "__default__": 1.0}})(),
+    )
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "parallel_tool", "args": {"value": "a"}, "id": "parallel-a"},
+            {"name": "parallel_tool", "args": {"value": "b"}, "id": "parallel-b"},
+        ],
+    )
+
+    with patch("app.agent.nodes.get_stream_writer", return_value=lambda _x: None):
+        result = await tool_node({"messages": [ai_msg], "remaining_tool_calls": 2}, config={})
+
+    assert [message.content for message in result["messages"]] == ["ok:a", "ok:b"]
+
+
+@pytest.mark.asyncio
+async def test_tool_node_enforces_remaining_tool_call_budget(monkeypatch):
+    """超过剩余工具预算的调用不得执行，并返回稳定反馈。"""
+    monkeypatch.setattr("app.agent.nodes.get_tool_map", lambda: {"_ok_tool": _ok_tool})
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: type("S", (), {"tool_timeout_s": {"_ok_tool": 1.0, "__default__": 1.0}})(),
+    )
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "_ok_tool", "args": {"value": "a"}, "id": "budget-a"},
+            {"name": "_ok_tool", "args": {"value": "b"}, "id": "budget-b"},
+        ],
+    )
+
+    with patch("app.agent.nodes.get_stream_writer", return_value=lambda _x: None):
+        result = await tool_node(
+            {"messages": [ai_msg], "remaining_tool_calls": 1}, config={}
+        )
+
+    assert result["remaining_tool_calls"] == 0
+    assert result["messages"][0].content == "echo:a"
+    assert result["messages"][1].status == "error"
+    assert "工具调用预算" in result["messages"][1].content
 
 
 # ────────────── 路由 ──────────────
