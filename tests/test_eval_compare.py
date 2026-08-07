@@ -131,6 +131,62 @@ def test_rag_case_preserves_zero_usage_and_citation() -> None:
     assert case.raw["source_citations"] == []
 
 
+@pytest.mark.asyncio
+async def test_rag_runner_sends_ab_variant_options_and_metadata() -> None:
+    dataset, _ = runner._select_dataset(_dataset(), limit=1)
+    captured: dict[str, object] = {}
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def __init__(self, body: dict):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        async def post(self, path: str, json: dict):
+            captured["path"] = path
+            captured["json"] = json
+            return FakeResponse({"eval_task_id": "task-1"})
+
+        async def get(self, _path: str):
+            return FakeResponse(
+                {
+                    "status": "completed",
+                    "details": [{"answer": "答案", "source_citations": []}],
+                    "raw": {"samples": [{}]},
+                }
+            )
+
+    spec = runner.ABExperimentSpec(
+        variant_id="rrf-k-17",
+        label="RRF k=17",
+        mode="hybrid",
+        is_baseline=False,
+        variable="rrf_k",
+        value=17,
+        retrieval_options={"bm25_enable": True, "rrf_k": 17},
+    )
+    result = await runner._run_rag(
+        FakeClient(),
+        dataset.items[0].kb_id,
+        dataset,
+        "hybrid",
+        timeout_s=30,
+        interval_s=0,
+        retrieval_options=spec.retrieval_options,
+        experiment_spec=spec,
+    )
+
+    assert captured["path"] == "/api/v2/knowledge-bases/00000000-0000-0000-0000-000000000001/evaluate"
+    assert captured["json"]["name"] == "p2-rrf-k-17"
+    assert captured["json"]["retrieval_options"] == {"bm25_enable": True, "rrf_k": 17}
+    assert result["variant"]["variant_id"] == "rrf-k-17"
+
+
 class _FakeSseResponse:
     async def aiter_lines(self):
         for line in (
